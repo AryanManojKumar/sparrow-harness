@@ -128,6 +128,11 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
             raise HTTPException(409, "a studio turn is running")
         return studio_mod.build(cfg, p)
 
+    @app.post("/projects/{pid}/cancel", dependencies=guarded)
+    def cancel(pid: str) -> dict:
+        """Stop the running turn and roll its edits back (`Studio.cancel`)."""
+        return {"stopped": studio.cancel(pid)}
+
     @app.post("/projects/{pid}/turns", dependencies=guarded)
     def turn(pid: str, body: TurnBody) -> StreamingResponse:
         p = held(pid)

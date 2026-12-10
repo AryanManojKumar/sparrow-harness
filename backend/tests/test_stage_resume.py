@@ -93,3 +93,48 @@ def test_the_pointer_survives_a_real_round_trip(paths):
     _api, bb_path = paths
     Store(bb_path).set_stage("verify")
     assert Blackboard.model_validate_json(bb_path.read_text()).stage == "verify"
+
+
+# ── stop ────────────────────────────────────────────────────────────────────
+
+def test_a_stage_that_fails_because_it_was_stopped_reports_stopped(tmp_path):
+    """/stop cancels the agent's turn, and the build step raises on the turn's
+    error. That is the stop the owner asked for — resumable, not "failed"."""
+    from sparrow.orchestrator import Event, Run
+
+    def build(run):
+        yield Event(Stage.BUILD, "progress", "building")
+        run.stop_requested = True       # /stop arrived; the cancelled turn raises
+        raise RuntimeError("the agent's turn ended with an error")
+
+    run = Run("p1", tmp_path, {Stage.BUILD: build})
+    run.stage = Stage.BUILD
+    kinds = [e.kind for e in run.advance()]
+    assert kinds[-1] == "stopped" and "failed" not in kinds
+    assert run.stage is Stage.BUILD, "the next advance resumes the same stage"
+
+
+def test_stop_cancels_a_studio_turn_with_no_run_streaming(paths, monkeypatch):
+    api, _ = paths
+    cancelled: list[str] = []
+
+    class Shop:
+        def cancel(self, pid):
+            cancelled.append(pid)
+            return True
+
+    monkeypatch.setattr(api, "Workshop", Shop)
+    r = TestClient(api.app).post("/projects/p1/stop")
+    assert r.status_code == 200 and r.json()["agent_stopped"] is True
+    assert cancelled == ["p1"]
+
+
+def test_stop_with_nothing_running_says_so(paths, monkeypatch):
+    api, _ = paths
+
+    class Shop:
+        def cancel(self, pid):
+            return False
+
+    monkeypatch.setattr(api, "Workshop", Shop)
+    assert TestClient(api.app).post("/projects/p1/stop").status_code == 409

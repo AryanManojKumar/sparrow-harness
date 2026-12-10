@@ -108,6 +108,11 @@ class Workshop:
             return self._check(c.get(f"/projects/{pid}/measure",
                                      params={"route": route})).json()
 
+    def cancel(self, pid: str) -> bool:
+        """Stop the project's running turn; True if one was running."""
+        with self._client() as c:
+            return bool(self._check(c.post(f"/projects/{pid}/cancel")).json().get("stopped"))
+
     def checkpoints(self, pid: str) -> list[dict]:
         with self._client() as c:
             return self._check(c.get(f"/projects/{pid}/checkpoints")).json()

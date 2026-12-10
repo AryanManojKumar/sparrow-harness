@@ -165,6 +165,10 @@ class Busy(RuntimeError):
     pass
 
 
+class Cancelled(RuntimeError):
+    """The owner stopped the turn; see `Studio.cancel`."""
+
+
 class ModelUnavailable(RuntimeError):
     pass
 
@@ -301,6 +305,7 @@ class Studio:
         self._live: dict[str, _Live] = {}
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
+        self._cancelled: set[str] = set()
         # Every runtime is started from this one thread, which lives as long as
         # the workshop. The jail runs with --die-with-parent, and Linux ties
         # that to the THREAD that spawned the process, not the process: started
@@ -369,6 +374,23 @@ class Studio:
 
     def busy(self, pid: str) -> bool:
         return self._lock(pid).locked()
+
+    def cancel(self, pid: str) -> bool:
+        """Stop the running turn now, and keep nothing it did.
+
+        A turn runs on its own thread and was built to outlive its caller, so
+        the office's /stop ended the stream and the agent went on spending:
+        measured on Core by Clare Smyth, a stopped build ran on for minutes
+        and held the lock, and the resumed build hit 409 until the workshop
+        was restarted. Closing the runtime makes the session's call raise; the
+        turn's thread sees the mark and rolls the workspace back to where the
+        turn began. A model call already on the wire is lost, not finished.
+        """
+        if not self.busy(pid):
+            return False
+        self._cancelled.add(pid)
+        self._close(pid)
+        return True
 
     def _run(self, live: _Live, proj: store.Project, prompt, emit) -> str:
         translate = Translator(proj.workspace)
@@ -485,6 +507,11 @@ class Studio:
         lock = self._lock(proj.pid)
         if not lock.acquire(False):
             raise Busy(proj.pid)
+        # Cleared here, under the lock and before the thread exists: `cancel`
+        # only acts on a held lock, so a stop that lands while the thread is
+        # still starting is kept, not wiped by the thread's first line.
+        self._cancelled.discard(proj.pid)
+        base = store.head(proj)
         q: queue.Queue = queue.Queue()
 
         def work() -> None:
@@ -507,17 +534,30 @@ class Studio:
                     # owner talks to is untouched.
                     live = replace(live, session=live.harness.start_session(
                         f"task-{int(time.time() * 1000)}"))
-                q.put(self._loop(live, proj, message, q.put, look_after, look_only))
-            except ModelUnavailable as e:
-                # The runtime is fine; only the model was not reachable. Keep it warm.
-                q.put({"kind": "error", "text": str(e)})
-            except Exception as e:  # the runtime died or the gateway refused
-                self._close(proj.pid)
-                q.put({"kind": "error", "text": f"{type(e).__name__}: {e}"[:800]})
+                end = self._loop(live, proj, message, q.put, look_after, look_only)
+                if proj.pid in self._cancelled:
+                    raise Cancelled(proj.pid)
+                q.put(end)
+            except Exception as e:
+                if isinstance(e, Cancelled) or proj.pid in self._cancelled:
+                    # Whatever the runtime's death raised, it was asked for.
+                    self._close(proj.pid)
+                    store.reset_to(proj, base)
+                    build(self.cfg, proj)   # the preview back to the last good site
+                    q.put({"kind": "error", "stopped": True,
+                           "text": "stopped on request — nothing from this turn was kept"})
+                elif isinstance(e, ModelUnavailable):
+                    # The runtime is fine; only the model was not reachable. Keep it warm.
+                    q.put({"kind": "error", "text": str(e)})
+                else:  # the runtime died or the gateway refused
+                    self._close(proj.pid)
+                    q.put({"kind": "error", "text": f"{type(e).__name__}: {e}"[:800]})
             finally:
+                self._cancelled.discard(proj.pid)
                 lock.release()
                 q.put(None)
 
         threading.Thread(target=work, daemon=True).start()
         while (e := q.get()) is not None:
             yield e
+

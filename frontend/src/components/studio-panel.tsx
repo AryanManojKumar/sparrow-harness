@@ -17,6 +17,7 @@ import {
   Palette,
   RotateCcw,
   Sparkles,
+  Square,
   Type,
   Wand2,
   Wrench,
@@ -33,6 +34,7 @@ import {
   studioRestore,
   studioTurn,
   studioUndo,
+  stopRun,
   type Followups,
   type GateAnswer,
   type StudioCheckpoint,
@@ -477,7 +479,23 @@ export function StudioPanel({
   // Drives the running timer in the activity header.
   const [now, setNow] = useState(() => Date.now());
 
-  const busy = turns.some((t) => t.state === "running") || undoing;
+  const turnRunning = turns.some((t) => t.state === "running");
+  const busy = turnRunning || undoing;
+  const [stopping, setStopping] = useState(false);
+  useEffect(() => {
+    if (!turnRunning) setStopping(false);
+  }, [turnRunning]);
+
+  // Ends the agent's turn now and keeps nothing it did — the turn's own stream
+  // then closes with "stopped on request".
+  async function stopTurn() {
+    setStopping(true);
+    try {
+      await stopRun(projectId);
+    } catch {
+      setStopping(false);
+    }
+  }
 
   function loadSuggestions() {
     setSuggestError(false);
@@ -967,9 +985,23 @@ export function StudioPanel({
             disabled={busy || Boolean(planned)}
             className="text-sm"
           />
-          <Button type="submit" size="icon" disabled={busy || !draft.trim() || Boolean(planned)} aria-label="Send">
-            {busy ? <Loader2 className="size-3.5 animate-spin" /> : <ArrowUp className="size-3.5" />}
-          </Button>
+          {turnRunning ? (
+            <Button
+              type="button"
+              size="icon"
+              variant="outline"
+              onClick={stopTurn}
+              disabled={stopping}
+              aria-label="Stop this change"
+              title="Stop now — nothing from this change is kept"
+            >
+              {stopping ? <Loader2 className="size-3.5 animate-spin" /> : <Square className="size-3 fill-current" />}
+            </Button>
+          ) : (
+            <Button type="submit" size="icon" disabled={busy || !draft.trim() || Boolean(planned)} aria-label="Send">
+              {busy ? <Loader2 className="size-3.5 animate-spin" /> : <ArrowUp className="size-3.5" />}
+            </Button>
+          )}
         </div>
         <p className="mt-1.5 flex items-center gap-1 text-[11px] text-muted-foreground">
           <Clock className="size-3" /> Usually 1–3 minutes · Enter to send · every change can be undone

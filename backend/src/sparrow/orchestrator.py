@@ -247,6 +247,16 @@ class Run:
                                         "artifacts": h.request.artifacts}))
                 return
             except Exception as e:               # a stage failing stops the run
+                if self.stop_requested:
+                    # The stage failed BECAUSE it was stopped — /stop cancels the
+                    # agent's turn, and the build step raises on its error. That
+                    # is the stop the owner asked for, not a failure to report.
+                    self.stop_requested = False
+                    yield self._emit(Event(
+                        self.stage, "stopped",
+                        f"stopped on request during {self.stage.value} — advance "
+                        "again to resume this stage"))
+                    return
                 # The frame that raised, not only the type: "TimeoutError:
                 # Timeout 30000ms exceeded" from a stage with forty Playwright
                 # calls in it named nothing anyone could act on.

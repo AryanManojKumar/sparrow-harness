@@ -432,7 +432,7 @@ export function BuildWorkspace() {
           type="button"
           onClick={() => stopRun(id).catch(() => {})}
           className="absolute bottom-4 right-4 z-20 rounded-md border border-border bg-card px-3 py-1.5 text-sm text-foreground shadow-sm hover:bg-muted"
-          title="Stops at the run's next step; Resume continues from the same stage"
+          title="Stops now — the agent's work in progress is discarded; Resume continues from the same stage"
         >
           Stop run
         </button>

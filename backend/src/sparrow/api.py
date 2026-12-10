@@ -744,23 +744,36 @@ def advance(pid: str) -> StreamingResponse:
 
 
 @app.post("/projects/{pid}/stop", tags=["run"],
-          summary="Stop the in-flight run at its next event")
+          summary="Stop the in-flight run, and any agent turn, now")
 def stop(pid: str) -> dict[str, Any]:
-    """Ask a running advance to stop.
+    """Stop a running advance, studio turn or follow-up.
 
     The only way to stop a run used to be killing the server, and that left an
     orphaned worker serving stale state on the same port — which then ran a
-    design stage nobody asked for. This is cooperative: the run stops at the
-    next event it reports, so no stage is cut off halfway through a write, and
-    the next /advance resumes from the same stage.
+    design stage nobody asked for. The run itself is cooperative: it stops at
+    the next event it reports, so no stage is cut off halfway through a write,
+    and the next /advance resumes from the same stage.
+
+    The agent is not cooperative and does not need to be. Its turn runs in the
+    workshop, on a thread built to outlive whoever was listening, so flagging
+    the run alone left a build spending for minutes after "stopped" and holding
+    the lock the resumed build then hit as 409. The workshop turn is cancelled
+    outright and its edits rolled back.
     """
     live = _LIVE.get(pid)
-    if live is None:
+    if live is not None:
+        live.run.stop_requested = True
+    agent = False
+    try:
+        agent = Workshop().cancel(pid)
+    except (WorkshopError, OSError, httpx.HTTPError):
+        pass                    # no workshop configured, or it is down: nothing to cancel
+    if live is None and not agent:
         raise HTTPException(409, "nothing is running for this project")
-    live.run.stop_requested = True
-    return {"project_id": pid, "stopping": True,
-            "note": "stops at the run's next event; a model call already in "
-                    "flight finishes first"}
+    return {"project_id": pid, "stopping": True, "agent_stopped": agent,
+            "note": ("the agent's turn was stopped and its edits discarded; "
+                     if agent else "") + ("the run stops at its next event"
+                                          if live is not None else "")}
 
 
 @app.get("/projects/{pid}/events", tags=["run"],

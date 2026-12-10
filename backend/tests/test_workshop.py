@@ -412,3 +412,69 @@ def test_save_asset_never_overwrites_and_rejects_bad_names(tmp_path):
     for bad in ["../x.png", "x.exe", "X.png", "a/b.png", ".png"]:
         with pytest.raises(store.StoreError):
             store.save_asset(proj, bad, b"a")
+
+
+# ── stopping a turn ─────────────────────────────────────────────────────────
+
+def _studio_with_a_busy_agent(tmp_path, monkeypatch):
+    """A Studio whose agent edits a file and then works until its runtime is closed."""
+    import threading
+    from sparrow.workshop import studio as studio_mod
+
+    proj = store.project(tmp_path / "root", "site-1")
+    store.import_workspace(proj, store.pack(_site(tmp_path)))
+    working, closed = threading.Event(), threading.Event()
+
+    class Session:
+        def run(self, prompt, on_notification=None):
+            (proj.workspace / "src/app/page.tsx").write_text("half-made edit")
+            working.set()
+            closed.wait(10)
+            raise BrokenPipeError("runtime closed")
+
+    class Harness:
+        client = None
+
+        def close(self):
+            closed.set()
+
+    builds: list[str] = []
+    monkeypatch.setattr(studio_mod, "build",
+                        lambda cfg, p: builds.append("built") or {"ok": True, "log": ""})
+    st = object.__new__(studio_mod.Studio)
+    st.cfg, st._live, st._locks = None, {}, {}
+    st._guard, st._cancelled = threading.Lock(), set()
+    st._launch = lambda p, token: studio_mod._Live(Harness(), Session(), token)
+    return st, proj, working, builds
+
+
+def test_a_stopped_turn_ends_now_and_keeps_nothing(tmp_path, monkeypatch):
+    import threading
+    st, proj, working, builds = _studio_with_a_busy_agent(tmp_path, monkeypatch)
+    events: list[dict] = []
+    t = threading.Thread(target=lambda: events.extend(st.turn(proj, "redo the hero", "tok")))
+    t.start()
+    assert working.wait(5)
+    assert st.busy("site-1")
+    assert st.cancel("site-1") is True
+    t.join(5)
+    assert not t.is_alive(), "the turn ends when stopped, not when the agent is done"
+    assert events[-1]["kind"] == "error" and events[-1].get("stopped")
+    assert (proj.workspace / "src/app/page.tsx").read_text() == "export default 1\n", \
+        "the half-made edit is rolled back"
+    assert builds, "the preview is rebuilt to the last good site"
+    assert not st.busy("site-1"), "the lock is free for the resumed build"
+    assert st.cancel("site-1") is False, "nothing left to stop"
+
+
+def test_a_runtime_that_dies_unasked_is_an_error_not_a_stop(tmp_path, monkeypatch):
+    import threading
+    st, proj, working, _ = _studio_with_a_busy_agent(tmp_path, monkeypatch)
+    events: list[dict] = []
+    t = threading.Thread(target=lambda: events.extend(st.turn(proj, "redo the hero", "tok")))
+    t.start()
+    assert working.wait(5)
+    st._close("site-1")                         # died, nobody asked
+    t.join(5)
+    assert events[-1]["kind"] == "error" and not events[-1].get("stopped")
+    assert "BrokenPipeError" in events[-1]["text"]
