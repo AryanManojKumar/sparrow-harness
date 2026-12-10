@@ -1,0 +1,82 @@
+{
+  "awaiting": true,
+  "gate": "gate:assets",
+  "question": "2 image(s) go on this page \u2014 for each one: use your own file, have one generated, or leave it out. 1 line(s) of the copy state something about your business that we had to make up \u2014 confirm or correct them, or leave the draft as it is.",
+  "options": [
+    {
+      "kind": "fact",
+      "ask_id": "testimonial-1",
+      "section_id": "testimonial",
+      "slot": "quote[]",
+      "question": "Can you provide eight approved customer quotes about their experiences with VoiceOwl, along with each speaker\u2019s name, role and company?",
+      "draft": "[Customer quote pending] \u00b7 [Customer quote pending] \u00b7 [Customer quote pending] \u00b7 [Customer quote pending] \u00b7 [Customer quote pending] \u00b7 [Customer quote pending] \u00b7 [Customer quote pending] \u00b7 [Customer quote pending]",
+      "invented": "None \u2014 customer quotes and speaker details were not supplied.",
+      "source_example": "",
+      "choices": [
+        {
+          "choice": "answer",
+          "label": "Give the real answer",
+          "detail": "Used verbatim, and never redrafted afterwards.",
+          "field": "text"
+        },
+        {
+          "choice": "keep",
+          "label": "Keep the draft as written"
+        }
+      ]
+    },
+    {
+      "kind": "logo",
+      "asset_id": "nav-logo",
+      "section_id": "nav",
+      "brief": "Your logo \u2014 the mark that goes in the navigation and the footer, and inside any product screenshot we generate for you",
+      "prominence": "thumbnail",
+      "uploaded": false,
+      "choices": [
+        {
+          "choice": "upload",
+          "label": "Upload our logo",
+          "detail": "Used as it is. Recoloured or placed on a neutral chip if it needs it, never redrawn \u2014 an image model asked to restyle a logo redraws the letterforms, and that is your trademark coming back subtly wrong.",
+          "accepts": "PNG, JPEG, WebP or SVG",
+          "post_file_to": "/projects/voiceowl-ai/assets/nav-logo"
+        },
+        {
+          "choice": "wordmark",
+          "label": "No logo file \u2014 set the name as a wordmark",
+          "detail": "The product name in the design direction's display typeface. No file, nothing invented."
+        }
+      ]
+    },
+    {
+      "kind": "image",
+      "asset_id": "feature-detail-1",
+      "section_id": "feature-detail",
+      "brief": "One product-interface capture showing VoiceOwl agent configuration and a call workflow with connections to existing tools, using verified product functionality.",
+      "prominence": "dominant",
+      "uploaded": false,
+      "choices": [
+        {
+          "choice": "upload",
+          "label": "Use my own image",
+          "detail": "Restyled to the chosen design direction. Any text it gains that the original did not have is rejected.",
+          "post_file_to": "/projects/voiceowl-ai/assets/feature-detail-1"
+        },
+        {
+          "choice": "as_is",
+          "label": "Use my image exactly as it is",
+          "detail": "No privacy scrub and no restyle \u2014 for pictures that are already public, like your own store screenshots or marketing art. Choose this only if it shows no customer data.",
+          "post_file_to": "/projects/voiceowl-ai/assets/feature-detail-1"
+        },
+        {
+          "choice": "generate",
+          "label": "Generate one from this description"
+        },
+        {
+          "choice": "skip",
+          "label": "No image \u2014 build the section from type and layout"
+        }
+      ]
+    }
+  ],
+  "artifacts": []
+}

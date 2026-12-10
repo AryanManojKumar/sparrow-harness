@@ -78,6 +78,8 @@ export function GatePanel({
   projectId,
   serverError,
   onAnswerGate,
+  initialDecisions,
+  submitLabel,
 }: {
   gate: GateInfo;
   directions: Direction[] | null;
@@ -87,11 +89,17 @@ export function GatePanel({
    *  stays open and answerable instead of collapsing into an error state. */
   serverError?: string | null;
   onAnswerGate: (payload: GateAnswer) => void;
+  /** Answers already in effect, pre-selected — the follow-ups after a first
+   *  version start from what that version used. */
+  initialDecisions?: Record<string, string>;
+  submitLabel?: string;
 }) {
   const [note, setNote] = useState("");
   const [productName, setProductName] = useState("");
   const [contentAnswers, setContentAnswers] = useState<Record<string, string>>({});
-  const [assetDecisions, setAssetDecisions] = useState<Record<string, string>>({});
+  const [assetDecisions, setAssetDecisions] = useState<Record<string, string>>(
+    initialDecisions ?? {}
+  );
   const [uploadedFiles, setUploadedFiles] = useState<Record<string, File>>({});
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -170,7 +178,12 @@ export function GatePanel({
   const allDecided = decidedCount === assetOptions.length;
 
   // Initialize content answers with draft values
-  if (factOptions.length > 0 && Object.keys(contentAnswers).length === 0) {
+  // Only when there is a draft to start from: with none, the initial value is
+  // `{}` again and this would set state on every render.
+  if (
+    factOptions.some((f) => f.draft) &&
+    Object.keys(contentAnswers).length === 0
+  ) {
     const initial: Record<string, string> = {};
     factOptions.forEach((f) => {
       if (f.ask_id && f.draft) {
@@ -523,7 +536,7 @@ export function GatePanel({
             disabled={uploading || !allDecided}
             onClick={handleMaterialGateSubmit}
           >
-            {uploading ? "Uploading…" : "Continue"}
+            {uploading ? "Uploading…" : (submitLabel ?? "Continue")}
             {!uploading && !allDecided && (
               <span className="ml-1.5 text-xs opacity-70">
                 ({decidedCount}/{assetOptions.length} decided)

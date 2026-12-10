@@ -359,11 +359,15 @@ export function BuildWorkspace() {
 
   // Finished — this run just completed; or a project reopened from the home
   // screen that stopped with its site already built (many runs end at verify
-  // with a complete page); or one the studio has already taken over.
+  // with a complete page); or one the studio has already taken over. A run
+  // that has just arrived at the preview gate is the same page: it opens in
+  // the studio, where the owner's material is asked for and the first edits
+  // happen, exactly as it does when it is reopened.
   const studioActive =
     Boolean(id) &&
     (phase === "done" ||
       inStudio ||
+      (phase === "gate" && previewReady && gate?.gate === "gate:preview") ||
       (phase === "paused" &&
         previewReady &&
         ["verify", "gate:preview", "done"].includes(stoppedStage ?? "")));

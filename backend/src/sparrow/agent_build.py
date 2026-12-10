@@ -274,12 +274,19 @@ def placeholders(run: Run, bb: Blackboard) -> list[str]:
         aid, decision, kind = a["id"], a.get("decision") or "generate", steps._kind(a)
         if decision == "skip" or (kind == "logo" and decision == "wordmark"):
             continue
-        if aid in done and done[aid].kind.value == kind:
+        upload = run.dir / "uploads" / a["upload"] if a.get("upload") else None
+        # The owner's own file is copied fresh every time, never taken on trust
+        # from what sits at its name. A stand-in left there by an earlier pass
+        # — a run stopped mid-restyle, then answered "as_is" — was "already
+        # produced" by that test, and Core by Clare Smyth shipped fifteen grey
+        # rectangles where its photographs belonged.
+        owner_copy = upload is not None and (
+            decision == "as_is" or (decision == "upload" and kind in ("logo", "video")))
+        if aid in done and done[aid].kind.value == kind and not owner_copy:
             records.append(done[aid])
             continue
         base = dict(id=aid, section_id=a["section_id"], brief=a["brief"],
                     prominence=Prominence(a["prominence"]))
-        upload = run.dir / "uploads" / a["upload"] if a.get("upload") else None
         if upload is not None and decision == "upload" and kind in ("logo", "video"):
             dest = public / "assets" / f"{aid}{upload.suffix.lower() if kind == 'logo' else upload.suffix}"
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -516,6 +523,87 @@ def step_build(run: Run) -> Iterator[Event]:
                 {"changed": end.get("changed", []), "checkpoint": end.get("checkpoint")})
 
 
+# ── follow-ups: the owner's material, after the first version ─────────────────
+
+FOLLOWUP = """The owner has looked at the first version of the site and answered the questions we held back until it existed. Apply exactly these changes and nothing else — the rest of the page stays as it is.
+
+{items}
+
+Real material wins over anything that stood in for it: put each file where its line says and take the stand-in out. A fact from the owner goes on the page in their words, in the section named. Then build, look at the page, and fix anything the new material made wrong — a crop that cuts the important part, text that no longer reads over an image, a layout that assumed a different shape."""
+
+
+def followup_message(run: Run, assets: dict[str, str],
+                     content: dict[str, str]) -> tuple[str, list[str]]:
+    """The owner's answers as one studio instruction, with their files pushed.
+
+    Returns (message, ids answered). Raises ValueError on an id that was not
+    asked, or an upload with no file behind it — a silently dropped answer is
+    the owner's real material lost.
+    """
+    from sparrow import steps
+    from sparrow.workshop.client import Workshop
+
+    follow = steps.load_followups(run)
+    asked = {o.get("asset_id") or o.get("ask_id"): o for o in follow.get("options", [])}
+    unknown = sorted((set(assets) | set(content)) - set(asked))
+    if unknown:
+        raise ValueError(f"not asked: {', '.join(unknown)}")
+    plan = {a["id"]: a for a in steps.merged_plan(run)}
+    ws = Workshop()
+    items: list[str] = []
+    done: list[str] = []
+
+    for aid, choice in assets.items():
+        o, a = asked[aid], plan.get(aid, {})
+        if choice == o.get("used") or choice == "skip":
+            continue                      # what the first version already does
+        where = f"the {o.get('section_id')} section"
+        if choice in ("upload", "as_is"):
+            name = a.get("upload")
+            f = run.dir / "uploads" / (name or "")
+            if not name or not f.is_file():
+                raise ValueError(f"{aid}: answered '{choice}' but no file was uploaded")
+            saved = ws.put_asset(run.project_id, f"owner-{name}", f.read_bytes(), replace=True)
+            src = saved.get("src") or saved.get("path")
+            if steps._kind(a) == "logo":
+                items.append(f"- The owner's logo is at src=\"{src}\". Use it in place of the "
+                             "name set as a wordmark, in the navigation and the footer. "
+                             "Never recolour it by redrawing; size it to the nav's height.")
+            else:
+                items.append(f"- The owner's own file for {where} is at src=\"{src}\" — "
+                             f"{o.get('brief', '')}. It replaces whatever image or "
+                             "placeholder sits in that slot now (or goes into it, if the "
+                             "slot was left empty).")
+        elif choice == "generate":
+            items.append(f"- {where}: there is no image here yet. Make one with "
+                         f"generate_asset ({'video' if steps._kind(a) == 'video' else 'image'}) "
+                         f"for this brief and place it: {o.get('brief', '')}")
+        done.append(aid)
+
+    for ask_id, text in content.items():
+        text = (text or "").strip()
+        if not text:
+            continue
+        o = asked[ask_id]
+        items.append(f"- {o.get('section_id')} section — the owner's real answer to "
+                     f"\"{o.get('question', '')}\": {text}\n  Put it on the page verbatim "
+                     "where that content belongs. It is theirs; do not rephrase it.")
+        done.append(ask_id)
+
+    return (FOLLOWUP.format(items="\n".join(items)) if items else ""), done
+
+
+def mark_followups(run: Run, answered: list[str]) -> None:
+    """Drop the answered questions; the follow-ups are done when none is left."""
+    from sparrow import steps
+
+    follow = steps.load_followups(run)
+    left = [o for o in follow.get("options", [])
+            if (o.get("asset_id") or o.get("ask_id")) not in set(answered)]
+    (run.dir / steps.FOLLOWUPS).write_text(json.dumps(
+        {"options": left, "answered": True}, indent=2))
+
+
 # ── verify ──────────────────────────────────────────────────────────────────
 
 def _pull(run: Run, into: Path) -> Path:
@@ -674,9 +762,14 @@ def step_verify(run: Run) -> Iterator[Event]:
                 {"findings": left, "for_owner": guard.as_dicts(claims)})
     words = sorted({w.strip() for f in claims
                     for w in f.detail.split(": ", 1)[-1].split(". ", 1)[0].split(",")})
+    follow = steps.load_followups(run)
+    waiting = [] if follow.get("answered") else follow.get("options", [])
     raise Halt(GateRequest(
         Stage.GATE_PREVIEW,
-        "The site is built. "
+        ("Your first version is ready. "
+         f"{len(waiting)} thing(s) on it only you can give us — your real images, "
+         "your logo, the facts we left out — are listed below. " if waiting else
+         "The site is built. ")
         + (f"{len(left)} check(s) still flag something"
            + (" (the agent looked and judged them fine)" if declined else "") + ": "
            + "; ".join(f"{f['kind']} — {f['detail'][:120]}" for f in left[:4]) + ". "

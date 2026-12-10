@@ -142,10 +142,16 @@ MODELS: dict[str, dict[Tier, str]] = {
     # of nine sections, and everything downstream — a design director and a
     # builder both on better models — inherited that and could not undo it. A
     # weak agent upstream is not a saving.
+    #
+    # 2026-11-26: moved to the non-prod South India gateway, which serves
+    # gpt-5.4, gpt-5.4-mini, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol and
+    # gpt-6-luna (all six answered a probe). sol is finally on offer, so TOP is
+    # sol. CHEAP and MID stay on terra rather than mini or luna, for the reason
+    # above: a weak agent upstream is not a saving.
     "azure": {
-        Tier.CHEAP: "gpt-5.6-terra",
-        Tier.MID: "gpt-5.6-terra",
-        Tier.TOP: "gpt-5.6-terra",
+        Tier.CHEAP: "gpt-6.1-terra",
+        Tier.MID: "gpt-6.1-terra",
+        Tier.TOP: "gpt-6.1-sol",
     },
 }
 
@@ -325,7 +331,7 @@ class OpenAIProvider:
                 "image_url": {"url": f"data:{mime};base64,{data}"},
             })
 
-        # The gpt-5.x line takes max_completion_tokens and rejects temperature.
+        # The gpt-5.x and gpt-6.x lines take max_completion_tokens and reject temperature.
         after = HEDGE_AFTER_BY_AGENT.get(getattr(self, "_agent_name", ""), HEDGE_AFTER)
         r = hedged(lambda: self.client.chat.completions.create(
             model=model,
@@ -348,15 +354,27 @@ class OpenAIProvider:
         )
 
 
-AZURE_APIM_DEFAULT_BASE = "https://voiceowl-ai-apim-gateway.azure-api.net/openai/v1"
+AZURE_APIM_DEFAULT_BASE = (
+    "https://voiceowl-non-prod-ai-apim-gateway-southindia.azure-api.net/southindia/openai/v1")
+
+
+def azure_headers(key: str) -> dict[str, str]:
+    """The subscription key under both header names APIM instances use.
+
+    The original gateway was configured for `api-key`; the South India one
+    takes only APIM's default, `Ocp-Apim-Subscription-Key`, and answers 401 to
+    the other. Each ignores the header it does not read, so sending both works
+    on either and a gateway move is a base-URL change, not a code change.
+    """
+    return {"api-key": key, "Ocp-Apim-Subscription-Key": key}
 
 
 class AzureAPIMProvider(OpenAIProvider):
     """The same wire format as OpenAI, behind VoiceOwl's API Management gateway.
 
     Two differences, both of which produce a 401 that reads like a bad key when
-    you get them wrong. The gateway authenticates on an `api-key` HEADER, not a
-    bearer token: send Authorization instead and APIM answers "missing
+    you get them wrong. The gateway authenticates on a subscription-key HEADER
+    (see `azure_headers`), not a bearer token: send Authorization instead and APIM answers "missing
     subscription key" — it never looks at the value. And the subscription key is
     32 hex characters; a UUID from the portal's Subscriptions blade is the
     subscription *id* and authenticates as nothing.
@@ -380,7 +398,7 @@ class AzureAPIMProvider(OpenAIProvider):
         # and means a misconfigured base_url fails loudly rather than leaking it
         # to whatever host was substituted.
         self.client = OpenAI(base_url=base, api_key=key,
-                             default_headers={"api-key": key},
+                             default_headers=azure_headers(key),
                              timeout=CALL_TIMEOUT, max_retries=CALL_RETRIES)
 
 

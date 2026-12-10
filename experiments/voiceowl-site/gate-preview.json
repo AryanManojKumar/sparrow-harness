@@ -1,0 +1,19 @@
+{
+  "awaiting": true,
+  "gate": "gate:preview",
+  "question": "The site is built. Every automatic check passed. Check these words on the page \u2014 if any is a name, number or fact you did not give us, remove it in the studio: Caller, Download, Explore, I\u2019d, Prospect, VoiceOwl\u2019s. Ship it, or keep editing in the studio?",
+  "options": [
+    {
+      "choice": "approve",
+      "label": "Looks good \u2014 publish"
+    },
+    {
+      "choice": "revise",
+      "label": "Send it back with a note",
+      "needs_note": true
+    }
+  ],
+  "artifacts": [
+    "/home/vo-01/Desktop/Prompts/Harness/projects/voiceowl-ai/workspace/out"
+  ]
+}

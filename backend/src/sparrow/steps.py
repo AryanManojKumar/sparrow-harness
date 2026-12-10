@@ -308,6 +308,21 @@ def record_product_name(run: Run, name: str) -> str:
 MAIN_REFERENCE = "main-reference.txt"
 MAIN_REFERENCE_LOST = "main-reference-lost.json"
 
+# How a project reaches its first page. "fast": one direction, adopted without
+# asking, and every question about the owner's material deferred until there
+# is a page to ask it on (FOLLOWUPS). "gated": three directions and the
+# material gate before anything is built. Measured on voiceowl-ai: 9.5 min of
+# machine time and two waits on the owner before the build started, five of
+# those minutes spent drawing two directions nobody had asked to see yet.
+FLOW = "flow.txt"
+FOLLOWUPS = "followups.json"
+
+
+def fast(run: Run) -> bool:
+    """A project written before the flow existed has no file: those are gated."""
+    f = run.dir / FLOW
+    return f.is_file() and f.read_text().strip() == "fast"
+
 
 def main_reference_note(run: Run) -> str:
     """For the design gate: the owner's main reference was not read, and why."""
@@ -351,6 +366,12 @@ def step_sources(run: Run, urls: list[str]) -> Iterator[Event]:
         # off, so no agent in the pipeline had ever seen a source site — the
         # design agent designed from a word count and the builder built from
         # prose. A section screenshot is ~1,700 tokens against a $3.50 run.
+        from sparrow import source_cache
+
+        r = source_cache.load(url, out_dir)
+        if r is not None:
+            types = classify(provider, r.bands)
+            return r, types
         r = extract(url, out_dir, shots=True)
         # One more attempt for a read that failed for a reason that can pass: a
         # timeout, a page that had not finished rendering. attio.com read on
@@ -359,6 +380,7 @@ def step_sources(run: Run, urls: list[str]) -> Iterator[Event]:
         if (not r.ok or len(r.bands) < 4) and not r.error.startswith("blocked before"):
             r = extract(url, out_dir, shots=True)
         types = classify(provider, r.bands) if r.ok and len(r.bands) >= 4 else []
+        source_cache.save(url, out_dir, r)
         return r, types
 
     unread: dict[str, str] = {}
@@ -777,6 +799,11 @@ def step_design(run: Run, alternatives: int = 3) -> Iterator[Event]:
 
     dd = DesignDirector()
     proposals, seen = [], []
+    if fast(run):
+        # One direction, not three: each is a ~100 s call, made in sequence
+        # because each must avoid the ones before it. The owner sees a page
+        # first; other looks are a question for after it.
+        alternatives = 1
     for i in range(alternatives):
         surf_txt = surface_facts(load_surfaces(run))
         ds, revised, u = dd.direct(
@@ -811,6 +838,13 @@ def step_design(run: Run, alternatives: int = 3) -> Iterator[Event]:
         html["sources"] = sources_html(pals)
     for r in render(html, run.dir / "specimens"):
         yield Event(Stage.DESIGN, "progress", f"specimen: {r.name}")
+
+    if fast(run):
+        adopt_direction(run, 0)
+        yield Event(Stage.DESIGN, "done",
+                    f"direction adopted: {seen[0].signature[:120]}",
+                    {"specimen": f"/projects/{run.project_id}/specimens/direction-0.png"})
+        return
 
     prefix = f"/projects/{run.project_id}/specimens"
     dark_count = sum(1 for p in pals.values() if p.dark)
@@ -1668,13 +1702,19 @@ def merged_plan(run: Run) -> list[dict]:
     return plan
 
 
-def add_owner_image(run: Run, filename: str, data: bytes, caption: str) -> dict:
+def add_owner_image(run: Run, filename: str, data: bytes, caption: str,
+                    as_is: bool = False) -> dict:
     """One more of the owner's own images, beyond the slots the plan asked for.
 
     The section plans ask for what their blueprint has room for — one picture
     on twenty-crm, whose owner had seven. When the agent designs the page the
     slots no longer decide the layout, so the rest of the owner's material
     goes in too, with their caption as the brief, and the agent places it.
+
+    `as_is` is the owner's word that the picture is already public — a
+    restaurant's own published photography — so it ships untouched: no scrub
+    (which boxes the chef's face as PII) and no restyle. Otherwise "upload",
+    the safe default for a screenshot that may carry customer data.
     """
     caption = " ".join(caption.split())[:300]
     if not caption:
@@ -1684,7 +1724,8 @@ def add_owner_image(run: Run, filename: str, data: bytes, caption: str) -> dict:
     n = 1 + max((int(a["id"].rsplit("-", 1)[1]) for a in plan
                  if a.get("extra") and a["id"].rsplit("-", 1)[1].isdigit()), default=0)
     entry = {"id": f"owner-{n}", "section_id": "any", "kind": "image", "brief": caption,
-             "prominence": "supporting", "extra": True, "decision": "upload"}
+             "prominence": "supporting", "extra": True,
+             "decision": "as_is" if as_is else "upload"}
     plan.append(entry)
     save_plan(run, plan)
     try:
@@ -2023,6 +2064,65 @@ def _winner_shots(run: Run, limit: int = 4) -> list[str]:
     return out
 
 
+# Sections that lead with a large picture, in the order a measured video lands
+# on one when the sources do not put theirs under the headline.
+_MEDIA_LED = ("product-showcase", "feature-detail", "hero", "testimonial", "feature-grid")
+
+
+def allocate_motion(run: Run) -> Iterator[Event]:
+    """Decide which section carries video, from the sources, when nothing has.
+
+    COMPOSE made this decision, seeing the whole page. The agent builder runs
+    without COMPOSE, and with it went the only line that ever set
+    `carries_motion` — so no video slot was planned on any agent-built site,
+    whatever the references did. Measured on voiceowl-ai: 3 of 3 reference
+    sites used video, Sierra's full-bleed under its headline; the page had none.
+
+    Deterministic and measured, not taste: a video is planned only when at
+    least half the sources show real footage; it goes under the hero headline
+    if a source puts one there, otherwise in the first media-led section built
+    from a source that has video.
+    """
+    bb = _bb(run)
+    if any(s.carries_motion for s in bb.sections):
+        return
+    footage = [v for v in load_motion(run)
+               if (v.get("w") or 0) >= 320 and (v.get("h") or 0) >= 180]
+    sites = {v.get("site") for v in footage}
+    pals = run.dir / "sources" / "palettes.json"
+    read = len(json.loads(pals.read_text())) if pals.is_file() else len(sites)
+    if not footage or len(sites) * 2 < max(read, 1):
+        return
+    by_id = {s.id: s for s in bb.sections}
+    winners = load_winners(run)
+    under = next((v for v in footage if v.get("under_heading")), None)
+    if under and "hero" in by_id:
+        mover, prominence = by_id["hero"], "dominant"
+        role = (f"footage running under the headline, the way {under.get('site')} "
+                "runs its own: atmosphere behind the words, never a picture of interface")
+    else:
+        mover = next((by_id[i] for i in _MEDIA_LED if i in by_id
+                      and (winners.get(i) or {}).get("site") in sites), None)
+        if mover is None:
+            return
+        prominence, role = "supporting", ""
+    mover.carries_motion = True
+    mover.motion_role = role
+    mover.motion_prominence = prominence
+    rejected = _replace(run, "/sections",
+                        [x.model_dump(mode="json")
+                         for x in sorted(bb.sections, key=lambda x: x.order)],
+                        agent="design-director",
+                        summary=f"motion: {mover.id} ({prominence}) — {len(sites)} of "
+                                f"{read} reference sites show video")
+    if rejected:
+        yield Event(Stage.GATE_ASSETS, "blocked",
+                    f"motion decided but not recorded ({rejected.code}): {rejected.message}")
+    yield Event(Stage.GATE_ASSETS, "progress",
+                f"video planned for {mover.id} ({prominence}): {len(sites)} of {read} "
+                "reference sites show video")
+
+
 def step_asset_gate(run: Run) -> Iterator[Event]:
     """Ask, per image, whose it is.
 
@@ -2042,7 +2142,16 @@ def step_asset_gate(run: Run) -> Iterator[Event]:
     one will be the largest thing on the page" is answerable; "asset hero-1" is
     not.
     """
+    from sparrow import agent_build
+
     existing = load_plan(run)
+    # Without COMPOSE (the agent builder), nothing else decides motion. Not
+    # gated on "no plan saved yet": every upload saves the merged plan, so an
+    # owner who posted photos before this gate — with the prompt, in the fast
+    # flow — read as already enumerated and lost the video their references
+    # measurably use. `allocate_motion` is idempotent and deterministic.
+    if agent_build.enabled():
+        yield from allocate_motion(run)
     plan = merged_plan(run)
 
     facts = content_asks(run)
@@ -2072,10 +2181,7 @@ def step_asset_gate(run: Run) -> Iterator[Event]:
                      "business that we had to make up — confirm or correct them, "
                      "or leave the draft as it is")
 
-    raise Halt(GateRequest(
-        Stage.GATE_ASSETS,
-        ". ".join(parts) + ".",
-        options=[{
+    options = [{
             "kind": "fact",
             "ask_id": f["id"],
             "section_id": f["section_id"],
@@ -2100,9 +2206,84 @@ def step_asset_gate(run: Run) -> Iterator[Event]:
             "prominence": a["prominence"],
             "uploaded": bool(a["upload"]),
             "choices": _choices_for(a, upload_url),
-        } for a in plan],
+        } for a in plan]
+
+    if fast(run):
+        yield from _defer_material(run, plan, facts, options)
+        return
+
+    raise Halt(GateRequest(
+        Stage.GATE_ASSETS,
+        ". ".join(parts) + ".",
+        options=options,
         artifacts=[],
     ))
+
+
+def fast_decision(a: dict, owned: bool = False) -> str:
+    """What the first version does with one slot when nobody has been asked.
+
+    A file the owner already gave is used. Otherwise an image is generated,
+    a logo is the name set as a wordmark, and a portrait is left out — it is
+    never generated. A video is generated: it is only planned when the sources
+    measurably use one, and it starts with the images, before the build, so
+    its minutes run under the agent's rather than after them.
+
+    `owned`: the owner has already given photographs of their own. Then an
+    empty image slot is left for the agent to fill from them, not generated —
+    measured on Core by Clare Smyth, fifteen of the restaurant's own photos
+    were posted with the prompt and the gate still sent eight "a Core dish" and
+    "the dining room" briefs to the image model, so the first version would
+    have shown invented food beside the real food.
+    """
+    allowed = decisions_for(a)
+    if a.get("upload"):
+        # The owner's own word on their file — "as_is" for a published photo —
+        # is theirs, not this function's to overwrite.
+        if a.get("decision") in ("upload", "as_is") and a["decision"] in allowed:
+            return a["decision"]
+        return "upload" if "upload" in allowed else allowed[0]
+    k = _kind(a)
+    if k == "logo":
+        return "wordmark"
+    if k == "portrait" or (k == "image" and owned):
+        return "skip"
+    return "generate" if "generate" in allowed else "skip"
+
+
+def _defer_material(run: Run, plan: list[dict], facts: list[dict],
+                    options: list[dict]) -> Iterator[Event]:
+    """Decide every slot without asking, and keep the questions for later.
+
+    Invented facts are left unanswered, so ASSETS retracts them before
+    anything is built on them: the first version says only what the owner
+    said. Each question is kept, with the answer the first version used, and
+    asked after the page exists — where "your dashboard goes here" can point
+    at the place instead of describing it.
+    """
+    owned = any(a.get("extra") and a.get("upload") and _kind(a) == "image" for a in plan)
+    decisions = {a["id"]: fast_decision(a, owned) for a in plan}
+    record_content_answers(run, {})
+    record_asset_decisions(run, decisions)
+    # A slot the owner already filled has nothing left to ask.
+    asks = [dict(o, used=decisions[o["asset_id"]]) if "asset_id" in o else dict(o, used="retracted")
+            for o in options
+            if not (o.get("asset_id") and decisions.get(o["asset_id"]) in ("upload", "as_is"))]
+    (run.dir / FOLLOWUPS).write_text(json.dumps(
+        {"options": asks, "answered": False}, indent=2))
+    yield Event(Stage.GATE_ASSETS, "done",
+                f"decided without asking: {sum(1 for d in decisions.values() if d == 'generate')} "
+                f"to generate, {sum(1 for d in decisions.values() if d == 'skip')} left out, "
+                f"{len(facts)} invented line(s) withheld · {len(asks)} question(s) kept "
+                "for after the first version")
+
+
+def load_followups(run: Run) -> dict:
+    f = run.dir / FOLLOWUPS
+    try:
+        return json.loads(f.read_text())
+    except (OSError, ValueError):
+        return {"options": [], "answered": True}
 
 
 def _choices_for(a: dict, upload_url: str) -> list[dict]:
@@ -2957,11 +3138,18 @@ def _video_size(path: Path) -> tuple[int, int]:
 
 
 def _write_png(data: bytes, path: Path, Image) -> None:
-    """Normalise whatever the user uploaded to the PNG the workspace expects."""
+    """Normalise whatever the user uploaded to the PNG the workspace expects.
+
+    Transparency is kept. A restaurant's dish shot cut out to sit on the page
+    is transparent around the plate, and `convert("RGB")` paints whatever
+    colour the hidden pixels hold — black, on Core's scallop — so the cut-out
+    arrived framed in black wedges.
+    """
     import io
 
     with Image.open(io.BytesIO(data)) as im:
-        im.convert("RGB").save(path, "PNG")
+        alpha = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
+        im.convert("RGBA" if alpha else "RGB").save(path, "PNG")
 
 
 def identity_block(run: Run, bb: Blackboard, section: Section) -> str:

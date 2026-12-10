@@ -1,0 +1,15 @@
+18:00:35 +     0s  ── build begins
+18:00:35 +     0s  build · started · build …
+18:06:22 +   347s  build · progress · agent: 19 model call(s), 1,140,215 tokens in (0 cached), 18,643 out · $6.260
+18:06:22 +   347s  build · done · Built a complete, responsive website in Core’s ivory and copper palette, with expandable menus, reservations, Clare’s philosophy, wine, the Chef’s Table and visiting information. The site passes its final checks.
+
+The su
+18:06:22 +   347s  ── verify begins
+18:06:22 +   347s  verify · started · verify …
+18:07:27 +   412s  verify · progress · agent: 9 model call(s), 183,405 tokens in (0 cached), 831 out · $0.942
+18:07:44 +   429s  verify · done · 0 finding(s) left after 1 fix round(s) · 1 possible claim(s) for the owner
+18:07:44 +   429s  verify · awaiting · Your first version is ready. 9 thing(s) on it only you can give us — your real images, your logo, the facts we left out — are listed below. Every automatic check passed. Check these words on the page — if any is a name, 
+18:07:44 +   429s     build             347s
+18:07:44 +   429s     verify             82s
+18:07:44 +   429s  STOPPED at gate:preview — Your first version is ready. 9 thing(s) on it only you can give us — your real images, your logo, the facts we left out — are listed below. Every automatic check passed. Check these words on the page — if any is a name, number or fact you did not give us, remove it in the studio: Chef’s, Core’s, Dir
+18:07:44 +   429s  spent $7.7825 · preview http://localhost:3000/projects/core-clare-smyth/preview/

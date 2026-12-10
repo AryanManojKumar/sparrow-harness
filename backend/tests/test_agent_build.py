@@ -573,3 +573,23 @@ def test_a_lost_main_reference_is_told_at_the_design_gate(project):
     note = steps.main_reference_note(project)
     assert "Your main reference, attio.com, could not be read" in note
     assert "follow supabase.com instead" in note
+
+
+def test_an_owner_photo_replaces_a_stand_in_left_by_an_earlier_pass(project, monkeypatch):
+    """Stopped mid-restyle as "upload", resumed as "as_is": the grey stand-in
+    already at owner-1.png must not be kept as if it were the photograph."""
+    from PIL import Image
+    from sparrow import steps
+
+    monkeypatch.setattr(steps, "asset_plan", lambda run: [dict(PLAN[1])])
+    buf = io.BytesIO()
+    Image.effect_noise((1600, 1000), 60).convert("RGB").save(buf, "PNG")
+    steps.add_owner_image(project, "room.png", buf.getvalue(), "the dining room")
+    steps.record_asset_decisions(project, {"hero-1": "generate", "owner-1": "upload"})
+    agent_build.placeholders(project, steps._bb(project))
+    shot = project.workspace / "public/assets/owner-1.png"
+    assert agent_build._still_stand_in(shot), "an upload waits on its restyle"
+
+    steps.record_asset_decisions(project, {"hero-1": "generate", "owner-1": "as_is"})
+    agent_build.placeholders(project, steps._bb(project))
+    assert not agent_build._still_stand_in(shot), "the owner's photo is copied in"

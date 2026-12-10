@@ -1,0 +1,277 @@
+{
+  "waiting": true,
+  "options": [
+    {
+      "kind": "logo",
+      "asset_id": "nav-logo",
+      "section_id": "nav",
+      "brief": "Your logo \u2014 the mark that goes in the navigation and the footer, and inside any product screenshot we generate for you",
+      "prominence": "thumbnail",
+      "uploaded": false,
+      "choices": [
+        {
+          "choice": "upload",
+          "label": "Upload our logo",
+          "detail": "Used as it is. Recoloured or placed on a neutral chip if it needs it, never redrawn \u2014 an image model asked to restyle a logo redraws the letterforms, and that is your trademark coming back subtly wrong.",
+          "accepts": "PNG, JPEG, WebP or SVG",
+          "post_file_to": "/projects/core-clare-smyth/assets/nav-logo"
+        },
+        {
+          "choice": "wordmark",
+          "label": "No logo file \u2014 set the name as a wordmark",
+          "detail": "The product name in the design direction's display typeface. No file, nothing invented."
+        }
+      ],
+      "used": "wordmark"
+    },
+    {
+      "kind": "image",
+      "asset_id": "hero-1",
+      "section_id": "hero",
+      "brief": "A food photograph showing a carefully composed Core dish made with British produce.",
+      "prominence": "supporting",
+      "uploaded": false,
+      "choices": [
+        {
+          "choice": "upload",
+          "label": "Use my own image",
+          "detail": "Restyled to the chosen design direction. Any text it gains that the original did not have is rejected.",
+          "post_file_to": "/projects/core-clare-smyth/assets/hero-1"
+        },
+        {
+          "choice": "as_is",
+          "label": "Use my image exactly as it is",
+          "detail": "No privacy scrub and no restyle \u2014 for pictures that are already public, like your own store screenshots or marketing art. Choose this only if it shows no customer data.",
+          "post_file_to": "/projects/core-clare-smyth/assets/hero-1"
+        },
+        {
+          "choice": "generate",
+          "label": "Generate one from this description"
+        },
+        {
+          "choice": "skip",
+          "label": "No image \u2014 build the section from type and layout"
+        }
+      ],
+      "used": "skip"
+    },
+    {
+      "kind": "image",
+      "asset_id": "hero-2",
+      "section_id": "hero",
+      "brief": "An interior photograph showing the restaurant\u2019s dining room and British craftsmanship.",
+      "prominence": "thumbnail",
+      "uploaded": false,
+      "choices": [
+        {
+          "choice": "upload",
+          "label": "Use my own image",
+          "detail": "Restyled to the chosen design direction. Any text it gains that the original did not have is rejected.",
+          "post_file_to": "/projects/core-clare-smyth/assets/hero-2"
+        },
+        {
+          "choice": "as_is",
+          "label": "Use my image exactly as it is",
+          "detail": "No privacy scrub and no restyle \u2014 for pictures that are already public, like your own store screenshots or marketing art. Choose this only if it shows no customer data.",
+          "post_file_to": "/projects/core-clare-smyth/assets/hero-2"
+        },
+        {
+          "choice": "generate",
+          "label": "Generate one from this description"
+        },
+        {
+          "choice": "skip",
+          "label": "No image \u2014 build the section from type and layout"
+        }
+      ],
+      "used": "skip"
+    },
+    {
+      "kind": "image",
+      "asset_id": "product-showcase-1",
+      "section_id": "product-showcase",
+      "brief": "Photograph of Core\u2019s dining room, showing its British craftsmanship and table settings.",
+      "prominence": "supporting",
+      "uploaded": false,
+      "choices": [
+        {
+          "choice": "upload",
+          "label": "Use my own image",
+          "detail": "Restyled to the chosen design direction. Any text it gains that the original did not have is rejected.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-1"
+        },
+        {
+          "choice": "as_is",
+          "label": "Use my image exactly as it is",
+          "detail": "No privacy scrub and no restyle \u2014 for pictures that are already public, like your own store screenshots or marketing art. Choose this only if it shows no customer data.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-1"
+        },
+        {
+          "choice": "generate",
+          "label": "Generate one from this description"
+        },
+        {
+          "choice": "skip",
+          "label": "No image \u2014 build the section from type and layout"
+        }
+      ],
+      "used": "skip"
+    },
+    {
+      "kind": "image",
+      "asset_id": "product-showcase-2",
+      "section_id": "product-showcase",
+      "brief": "Photograph of the Chef\u2019s Table, showing its view through the glass into the kitchen.",
+      "prominence": "thumbnail",
+      "uploaded": false,
+      "choices": [
+        {
+          "choice": "upload",
+          "label": "Use my own image",
+          "detail": "Restyled to the chosen design direction. Any text it gains that the original did not have is rejected.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-2"
+        },
+        {
+          "choice": "as_is",
+          "label": "Use my image exactly as it is",
+          "detail": "No privacy scrub and no restyle \u2014 for pictures that are already public, like your own store screenshots or marketing art. Choose this only if it shows no customer data.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-2"
+        },
+        {
+          "choice": "generate",
+          "label": "Generate one from this description"
+        },
+        {
+          "choice": "skip",
+          "label": "No image \u2014 build the section from type and layout"
+        }
+      ],
+      "used": "skip"
+    },
+    {
+      "kind": "image",
+      "asset_id": "product-showcase-3",
+      "section_id": "product-showcase",
+      "brief": "Photograph of a Core Seasons dish, such as poached Scottish langoustine.",
+      "prominence": "thumbnail",
+      "uploaded": false,
+      "choices": [
+        {
+          "choice": "upload",
+          "label": "Use my own image",
+          "detail": "Restyled to the chosen design direction. Any text it gains that the original did not have is rejected.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-3"
+        },
+        {
+          "choice": "as_is",
+          "label": "Use my image exactly as it is",
+          "detail": "No privacy scrub and no restyle \u2014 for pictures that are already public, like your own store screenshots or marketing art. Choose this only if it shows no customer data.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-3"
+        },
+        {
+          "choice": "generate",
+          "label": "Generate one from this description"
+        },
+        {
+          "choice": "skip",
+          "label": "No image \u2014 build the section from type and layout"
+        }
+      ],
+      "used": "skip"
+    },
+    {
+      "kind": "image",
+      "asset_id": "product-showcase-4",
+      "section_id": "product-showcase",
+      "brief": "Photograph of a Core Classics dish, such as Potato and roe.",
+      "prominence": "thumbnail",
+      "uploaded": false,
+      "choices": [
+        {
+          "choice": "upload",
+          "label": "Use my own image",
+          "detail": "Restyled to the chosen design direction. Any text it gains that the original did not have is rejected.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-4"
+        },
+        {
+          "choice": "as_is",
+          "label": "Use my image exactly as it is",
+          "detail": "No privacy scrub and no restyle \u2014 for pictures that are already public, like your own store screenshots or marketing art. Choose this only if it shows no customer data.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-4"
+        },
+        {
+          "choice": "generate",
+          "label": "Generate one from this description"
+        },
+        {
+          "choice": "skip",
+          "label": "No image \u2014 build the section from type and layout"
+        }
+      ],
+      "used": "skip"
+    },
+    {
+      "kind": "image",
+      "asset_id": "product-showcase-5",
+      "section_id": "product-showcase",
+      "brief": "Photograph of a dessert, such as Core apple or pear and verbena.",
+      "prominence": "thumbnail",
+      "uploaded": false,
+      "choices": [
+        {
+          "choice": "upload",
+          "label": "Use my own image",
+          "detail": "Restyled to the chosen design direction. Any text it gains that the original did not have is rejected.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-5"
+        },
+        {
+          "choice": "as_is",
+          "label": "Use my image exactly as it is",
+          "detail": "No privacy scrub and no restyle \u2014 for pictures that are already public, like your own store screenshots or marketing art. Choose this only if it shows no customer data.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-5"
+        },
+        {
+          "choice": "generate",
+          "label": "Generate one from this description"
+        },
+        {
+          "choice": "skip",
+          "label": "No image \u2014 build the section from type and layout"
+        }
+      ],
+      "used": "skip"
+    },
+    {
+      "kind": "image",
+      "asset_id": "product-showcase-6",
+      "section_id": "product-showcase",
+      "brief": "Photograph of a dining detail at Core, showing the fine bone china or silverware.",
+      "prominence": "thumbnail",
+      "uploaded": false,
+      "choices": [
+        {
+          "choice": "upload",
+          "label": "Use my own image",
+          "detail": "Restyled to the chosen design direction. Any text it gains that the original did not have is rejected.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-6"
+        },
+        {
+          "choice": "as_is",
+          "label": "Use my image exactly as it is",
+          "detail": "No privacy scrub and no restyle \u2014 for pictures that are already public, like your own store screenshots or marketing art. Choose this only if it shows no customer data.",
+          "post_file_to": "/projects/core-clare-smyth/assets/product-showcase-6"
+        },
+        {
+          "choice": "generate",
+          "label": "Generate one from this description"
+        },
+        {
+          "choice": "skip",
+          "label": "No image \u2014 build the section from type and layout"
+        }
+      ],
+      "used": "skip"
+    }
+  ],
+  "question": "9 thing(s) on this page only you can give us. Each one shows what the first version used instead."
+}

@@ -50,7 +50,8 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
-from sparrow.providers import AZURE_APIM_DEFAULT_BASE, CACHE_READ_RATE, MODELS, PRICES, Tier
+from sparrow.providers import (AZURE_APIM_DEFAULT_BASE, CACHE_READ_RATE, MODELS, PRICES, Tier,
+                               azure_headers)
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
@@ -153,7 +154,7 @@ def upstream() -> Upstream:
     if name == "azure":
         key = os.environ.get("AZURE_APIM_KEY")
         base = os.environ.get("AZURE_APIM_BASE_URL", AZURE_APIM_DEFAULT_BASE)
-        headers = {"api-key": key or ""}
+        headers = azure_headers(key or "")
     elif name == "openai":
         key = os.environ.get("OPENAI_API_KEY")
         base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -169,9 +170,13 @@ def upstream() -> Upstream:
 
 def normalize(body: dict, model: str) -> dict:
     body = {**body, "model": model}
-    if model.startswith("gpt-5"):
+    if model.startswith(("gpt-5", "gpt-6")):
         if "max_tokens" in body:
             body.setdefault("max_completion_tokens", body.pop("max_tokens"))
+        # Azure's Responses API rejects a limit under 16; the studio runtime
+        # sends 1 for probes and compaction, which failed the whole turn.
+        if isinstance(body.get("max_completion_tokens"), int):
+            body["max_completion_tokens"] = max(16, body["max_completion_tokens"])
         body.pop("temperature", None)
     return body
 

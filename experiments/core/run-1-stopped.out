@@ -1,0 +1,44 @@
+17:55:13 +     3s  created core-clare-smyth (fast flow)
+17:55:13 +     3s  photo owner-1 ← COREbyClareSmyth-22.jpg
+17:55:13 +     3s  photo owner-2 ← COREbyClareSmyth-24.jpg
+17:55:13 +     3s  photo owner-3 ← COREbyClareSmyth-45b.jpg
+17:55:13 +     3s  photo owner-4 ← COREbyClareSmyth-46b.jpg
+17:55:13 +     3s  photo owner-5 ← COREbyClareSmyth-49.jpg
+17:55:13 +     3s  photo owner-6 ← COREbyClareSmyth-42.jpg
+17:55:13 +     3s  photo owner-7 ← COREbyClareSmyth-5.jpg
+17:55:13 +     3s  photo owner-8 ← CORE-cornishturbot-1.jpg
+17:55:13 +     3s  photo owner-9 ← 107-poached-sea-bass_doj_crop-1-1.png
+17:55:13 +     3s  photo owner-10 ← Scallop_1c.png
+17:55:13 +     3s  photo owner-11 ← Potato_1.png
+17:55:13 +     3s  photo owner-12 ← 107-rhubarbpainperdu_doj_crop-Nov23.jpg
+17:55:13 +     3s  photo owner-13 ← ClareSmyth_23v2.jpg
+17:55:13 +     3s  photo owner-14 ← CORE_team02.jpg
+17:55:13 +     3s  photo owner-15 ← 3Stars_ClareSmyth_copperx.png
+17:55:13 +     3s  ── sources begins
+17:55:13 +     3s  sources · started · sources …
+17:55:53 +    42s  sources · blocked · www.indianaccent.com: unreadable or too thin — skipped (only 2 section(s) on the page)
+17:55:57 +    46s  sources · progress · primary reference: www.alinearestaurant.com · $0.015
+17:56:28 +    78s  sources · done · 6 sections · 4 blueprints
+17:56:28 +    78s  ── design begins
+17:56:28 +    78s  design · started · design …
+17:57:36 +   146s  design · progress · direction 1: The bone-china caption tab: an ivory photographic label with a s · $0.234
+17:57:39 +   149s  design · done · direction adopted: The bone-china caption tab: an ivory photographic label with a single copper lip, carrying an exact dish or experience n
+17:57:39 +   149s  ── content begins
+17:57:39 +   149s  content · started · content …
+17:58:01 +   171s  content · done · copy drafted for 6 section(s) · 0 invented fact(s) to confirm
+17:58:01 +   171s  ── gate:assets begins
+17:58:01 +   171s  gate:assets · started · gate:assets …
+17:58:01 +   171s  gate:assets · done · decided without asking: 8 to generate, 0 left out, 0 invented line(s) withheld · 9 question(s) kept for after the first version
+17:58:01 +   171s  ── assets begins
+17:58:01 +   171s  assets · started · assets …
+17:58:05 +   175s  assets · done · 23 image(s) being made while the agent builds — it starts on placeholders of the final size
+17:58:05 +   175s  ── build begins
+17:58:05 +   175s  build · started · build …
+17:58:19 +   189s  build · stopped · stopped on request during build — advance again to resume this stage
+17:58:19 +   189s     sources            75s
+17:58:19 +   189s     design             71s
+17:58:19 +   189s     content            22s
+17:58:19 +   189s     gate:assets         0s
+17:58:19 +   189s     assets              3s
+17:58:19 +   189s     build              14s
+17:58:19 +   189s  spent $0.5801 · preview http://localhost:3000/projects/core-clare-smyth/preview/

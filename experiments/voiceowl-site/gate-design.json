@@ -1,0 +1,40 @@
+{
+  "awaiting": true,
+  "gate": "gate:design",
+  "question": "Which direction should the site take?  (0 of 3 of your reference sites use a dark ground.)",
+  "options": [
+    {
+      "index": 0,
+      "signature": "The VoiceOwl conversation ribbon: a live, two-channel voice trace whose teal agent signal and blue caller signal resolve into a shared navy line at the human handoff.",
+      "atmosphere": "VoiceOwl feels like a well-run conversation floor: clear voices, warm human context and visible operational control. Light blue grounds, deep navy typography and saturated signal colours connect the identity to telephony rather than generic AI mystique. Expression lives in an animated call signal and illustrative conversation scenes; security claims and earned outcomes remain calm and legible.",
+      "type": "Barlow Semi Condensed / Hind",
+      "specimen": "/projects/voiceowl-ai/specimens/direction-0.png"
+    },
+    {
+      "index": 1,
+      "signature": "The VoiceOwl action lenses: translucent, softly intersecting geometric lenses carrying GENERATE, VERIFY, CONNECT and QUALIFY, turning the platform's actual solution names into its recognizable visual instrument.",
+      "atmosphere": "VoiceOwl feels like the place where a conversation becomes completed work: a lead generated, a contact verified, a gatekeeper navigated, a prospect qualified. Pale yellow grounds bring the warmth of the logo into an otherwise precise enterprise vocabulary, with navy typography and restrained, functional colour. The expression comes from the platform's action verbs and living analytical illustrations\u2014not an anthropomorphic agent or a simulated dashboard.",
+      "type": "Manrope / Mukta",
+      "specimen": "/projects/voiceowl-ai/specimens/direction-1.png"
+    },
+    {
+      "index": 2,
+      "signature": "The VoiceOwl script atlas: a living field of oversized, softly printed glyphs from different writing systems that makes the platform\u2019s language breadth tangible without becoming a globe, waveform or agent mascot.",
+      "atmosphere": "VoiceOwl feels like an enterprise platform built for a world that does not speak in one voice. A mineral-rose ground, navy lettering and decisive crimson actions give its multilingual capability warmth without borrowing the familiar blue AI aesthetic. Human conversation imagery sits alongside a living typographic language field; operational evidence stays plain, readable and unembellished.",
+      "type": "Archivo / Golos Text",
+      "specimen": "/projects/voiceowl-ai/specimens/direction-2.png"
+    },
+    {
+      "index": -1,
+      "choice": "other",
+      "signature": "None of these \u2014 describe what you want instead",
+      "atmosphere": "Say what to change (darker, warmer, bolder, less green) and three new directions are proposed against it.",
+      "type": "",
+      "specimen": null
+    }
+  ],
+  "artifacts": [
+    "/home/vo-01/Desktop/Prompts/Harness/projects/voiceowl-ai/specimens",
+    "/projects/voiceowl-ai/specimens/sources.png"
+  ]
+}
