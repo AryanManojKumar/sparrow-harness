@@ -296,8 +296,14 @@ def test_gateway_refuses_bad_tokens_and_other_models(gw):
 # ── workshop api ────────────────────────────────────────────────────────────
 
 class _FakeStudio:
+    def __init__(self):
+        self.forgotten = []
+
     def busy(self, pid):
         return False
+
+    def forget(self, pid):
+        self.forgotten.append(pid)
 
 
 @pytest.fixture
@@ -327,6 +333,19 @@ def test_workshop_import_then_history_and_preview_guard(shop, tmp_path):
     assert client.get("/projects/site-1/preview/%2e%2e/%2e%2e/workshop.env",
                       headers=auth).status_code in (400, 403, 404)
     assert client.get("/projects/BAD..ID/checkpoints", headers=auth).status_code in (400, 404)
+
+
+def test_importing_a_workspace_closes_the_runtime_bound_to_the_old_one(tmp_path):
+    """The jail binds the directory an import deletes; a warm runtime from the
+    previous attempt would read and write a directory that no longer exists."""
+    fake = _FakeStudio()
+    cfg = WorkshopConfig(root=tmp_path / "root", token="t" * 32, deps=tmp_path,
+                         node=tmp_path, llm_url="http://office/llm/v1")
+    client = TestClient(create_app(cfg, studio=fake))
+    r = client.put("/projects/site-1/workspace", headers={"authorization": "Bearer " + "t" * 32},
+                   content=store.pack(_site(tmp_path)))
+    assert r.status_code == 200
+    assert fake.forgotten == ["site-1"]
 
 
 def test_routes_lists_owner_pages_only(tmp_path):
@@ -412,3 +431,85 @@ def test_save_asset_never_overwrites_and_rejects_bad_names(tmp_path):
     for bad in ["../x.png", "x.exe", "X.png", "a/b.png", ".png"]:
         with pytest.raises(store.StoreError):
             store.save_asset(proj, bad, b"a")
+
+
+# ── stopping a turn ─────────────────────────────────────────────────────────
+
+def _studio_with_a_busy_agent(tmp_path, monkeypatch):
+    """A Studio whose agent edits a file and then works until its runtime is closed."""
+    import threading
+    from sparrow.workshop import studio as studio_mod
+
+    proj = store.project(tmp_path / "root", "site-1")
+    store.import_workspace(proj, store.pack(_site(tmp_path)))
+    working, closed = threading.Event(), threading.Event()
+
+    class Session:
+        def run(self, prompt, on_notification=None):
+            (proj.workspace / "src/app/page.tsx").write_text("half-made edit")
+            working.set()
+            closed.wait(10)
+            raise BrokenPipeError("runtime closed")
+
+    class Harness:
+        client = None
+
+        def close(self):
+            closed.set()
+
+    builds: list[str] = []
+    monkeypatch.setattr(studio_mod, "build",
+                        lambda cfg, p: builds.append("built") or {"ok": True, "log": ""})
+    st = object.__new__(studio_mod.Studio)
+    st.cfg, st._live, st._locks = None, {}, {}
+    st._guard, st._cancelled = threading.Lock(), set()
+    st._launch = lambda p, token: studio_mod._Live(Harness(), Session(), token)
+    return st, proj, working, builds
+
+
+def test_a_stopped_turn_ends_now_and_keeps_nothing(tmp_path, monkeypatch):
+    import threading
+    st, proj, working, builds = _studio_with_a_busy_agent(tmp_path, monkeypatch)
+    events: list[dict] = []
+    t = threading.Thread(target=lambda: events.extend(st.turn(proj, "redo the hero", "tok")))
+    t.start()
+    assert working.wait(5)
+    assert st.busy("site-1")
+    assert st.cancel("site-1") is True
+    t.join(5)
+    assert not t.is_alive(), "the turn ends when stopped, not when the agent is done"
+    assert events[-1]["kind"] == "error" and events[-1].get("stopped")
+    assert (proj.workspace / "src/app/page.tsx").read_text() == "export default 1\n", \
+        "the half-made edit is rolled back"
+    assert builds, "the preview is rebuilt to the last good site"
+    assert not st.busy("site-1"), "the lock is free for the resumed build"
+    assert st.cancel("site-1") is False, "nothing left to stop"
+
+
+def test_a_runtime_that_dies_unasked_is_an_error_not_a_stop(tmp_path, monkeypatch):
+    import threading
+    st, proj, working, _ = _studio_with_a_busy_agent(tmp_path, monkeypatch)
+    events: list[dict] = []
+    t = threading.Thread(target=lambda: events.extend(st.turn(proj, "redo the hero", "tok")))
+    t.start()
+    assert working.wait(5)
+    st._close("site-1")                         # died, nobody asked
+    t.join(5)
+    assert events[-1]["kind"] == "error" and not events[-1].get("stopped")
+    assert "BrokenPipeError" in events[-1]["text"]
+
+
+def test_a_new_workspace_starts_a_new_conversation(tmp_path):
+    """A resumed build read its own 'workspace unavailable' turns and ended
+    with 'I'll build now'; the old conversation is set aside, not resumed."""
+    cfg = WorkshopConfig(root=tmp_path / "root", token="t" * 32, deps=tmp_path,
+                         node=tmp_path, llm_url="http://office/llm/v1")
+    proj = store.Project("site-1", cfg.root / "site-1")
+    archive = store.pack(_site(tmp_path))
+    store.import_workspace(proj, archive)
+    old = proj.home / "sessions" / "x" / "studio"
+    old.mkdir(parents=True)
+    (old / "session.v4.jsonl.zstd").write_bytes(b"old")
+    store.import_workspace(proj, archive)
+    assert not (proj.home / "sessions").exists()
+    assert (proj.home / "sessions.prev" / "x" / "studio" / "session.v4.jsonl.zstd").is_file()

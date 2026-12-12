@@ -517,3 +517,93 @@ def test_the_agent_is_told_the_directions_motion_and_treatments():
     assert bb.design_system.motion
     assert f"Its motion, to build, not to describe: {bb.design_system.motion}" in \
         agent_build.direction_note(bb)
+
+
+# ── arrival ─────────────────────────────────────────────────────────────────
+
+BRIEF_MOTION = """  OTHER
+    something
+  MOTION
+    always-running motion: 2/2  — e.g. cursorBlink, marquee
+    interaction tempo: 400ms typical (range 100-400ms)
+    ARRIVAL — read off the page, not guessed.
+      46% of all elements are staged this way
+      they start at opacity 0.00  — from nothing, not a partial fade
+      and rise 60px into place
+      over 400ms
+  ENCLOSURE
+    boxed 12%
+"""
+
+
+def test_the_sources_motion_is_read_from_the_design_brief_and_handed_over(project):
+    (project.dir / "sources/design-brief.md").write_text(BRIEF_MOTION)
+    block, nums = agent_build.source_motion(project)
+    assert nums == {"share": 0.46, "from": 0.0, "travel": 60, "ms": 400}
+    assert "cursorBlink" in block and "ENCLOSURE" not in block
+    assert "How the reference sites move" in agent_build.dossier_for(project)
+
+
+def test_a_page_that_stages_far_fewer_entrances_than_the_sources_is_a_finding():
+    src = {"share": 0.46, "from": 0.0, "travel": 60, "ms": 400}
+    found = guard.check_arrival({"share": 0.0}, src)
+    assert found[0].kind == "arrival" and "stage 46%" in found[0].detail
+    assert "rising 60px, over 400ms" in found[0].detail
+    assert guard.check_arrival({"share": 0.3}, src) == []
+    assert guard.check_arrival({"share": 0.0}, {"share": 0.04}) == [], "sources barely move"
+    assert guard.check_arrival({"share": 0.0}, None) == []
+    # staged as one wrapper per block: few elements themselves, most through a parent
+    assert guard.check_arrival({"share": 0.10, "reach": 0.55}, src) == []
+
+
+def test_the_agent_is_told_how_sections_arrive():
+    bb = _bb()
+    bb.design_system.arrival = "headings rise 15px from opacity 0 over 400ms"
+    assert "How each section arrives as the reader reaches it, to build: headings rise" \
+        in agent_build.direction_note(bb)
+
+
+def test_a_lost_main_reference_is_told_at_the_design_gate(project):
+    from sparrow import steps
+
+    assert steps.main_reference_note(project) == ""
+    (project.dir / steps.MAIN_REFERENCE_LOST).write_text(json.dumps(
+        {"named": "attio.com", "reason": "only 2 section(s) on the page",
+         "followed": "supabase.com"}))
+    note = steps.main_reference_note(project)
+    assert "Your main reference, attio.com, could not be read" in note
+    assert "follow supabase.com instead" in note
+
+
+def test_an_owner_photo_replaces_a_stand_in_left_by_an_earlier_pass(project, monkeypatch):
+    """Stopped mid-restyle as "upload", resumed as "as_is": the grey stand-in
+    already at owner-1.png must not be kept as if it were the photograph."""
+    from PIL import Image
+    from sparrow import steps
+
+    monkeypatch.setattr(steps, "asset_plan", lambda run: [dict(PLAN[1])])
+    buf = io.BytesIO()
+    Image.effect_noise((1600, 1000), 60).convert("RGB").save(buf, "PNG")
+    steps.add_owner_image(project, "room.png", buf.getvalue(), "the dining room")
+    steps.record_asset_decisions(project, {"hero-1": "generate", "owner-1": "upload"})
+    agent_build.placeholders(project, steps._bb(project))
+    shot = project.workspace / "public/assets/owner-1.png"
+    assert agent_build._still_stand_in(shot), "an upload waits on its restyle"
+
+    steps.record_asset_decisions(project, {"hero-1": "generate", "owner-1": "as_is"})
+    agent_build.placeholders(project, steps._bb(project))
+    assert not agent_build._still_stand_in(shot), "the owner's photo is copied in"
+
+
+def test_a_turn_that_built_nothing_is_continued_not_failed():
+    from sparrow.agent_build import BUILD_CONTINUE, BUILD_RESUME, _follow_up
+
+    announced = {"kind": "done", "reply": "I'll build the complete page now.", "checkpoint": None}
+    assert _follow_up(announced)[0] == BUILD_CONTINUE
+    dropped = {"kind": "error", "text": "the model did not answer — it may be rate-limited"}
+    assert _follow_up(dropped)[0] == BUILD_RESUME
+    # Not retried: success, a change that broke the site, a stop, a real error.
+    assert _follow_up({"kind": "done", "checkpoint": "abc"}) is None
+    assert _follow_up({"kind": "done", "checkpoint": None, "reverted": True}) is None
+    assert _follow_up({"kind": "error", "stopped": True, "text": "stopped on request"}) is None
+    assert _follow_up({"kind": "error", "text": "KeyError: 'x'"}) is None

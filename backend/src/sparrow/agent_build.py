@@ -113,8 +113,38 @@ def direction_note(bb: Blackboard) -> str:
             "direction. Start from it; type, layout, composition and the final palette are "
             "yours.\n"
             + (f"\nIts motion, to build, not to describe: {ds.motion}\n" if ds.motion else "")
+            + (f"\nHow each section arrives as the reader reaches it, to build: "
+               f"{ds.arrival}\n" if ds.arrival else "")
             + (f"\nIts surface treatments (each in its place, not spread across the page):"
                f"{treat}\n" if treat else ""))
+
+
+def source_motion(run: Run) -> tuple[str, dict | None]:
+    """The scout's MOTION block from the design brief, and its arrival numbers.
+
+    The block is the scout's measurement of the reference sites, already
+    written for an agent to read; the numbers are parsed back out of it so the
+    check holds the page to the same figures the agent was shown.
+    """
+    f = run.dir / "sources" / "design-brief.md"
+    text = f.read_text() if f.is_file() else ""
+    m = re.search(r"^ *MOTION\n(.*?)(?=^ *[A-Z][A-Z /&-]{3,}\n|\Z)", text, re.M | re.S)
+    if not m:
+        return "", None
+    block = m.group(1).rstrip()
+    share = re.search(r"(\d+)% of all elements are staged", block)
+    if not share:
+        return block, None
+    num = lambda pat, d: (lambda x: float(x.group(1)) if x else d)(re.search(pat, block))
+    return block, {"share": int(share.group(1)) / 100,
+                   "from": num(r"start at opacity ([\d.]+)", 1.0),
+                   "travel": int(num(r"rise (\d+)px", 0)), "ms": int(num(r"over (\d+)ms", 0))}
+
+
+def motion_note(run: Run) -> str:
+    block, _ = source_motion(run)
+    return (f"\nHow the reference sites move (measured on the live pages):\n\n{block}\n"
+            if block else "")
 
 
 def scale_note(run: Run) -> str:
@@ -131,7 +161,7 @@ def dossier_for(run: Run, bb: Blackboard | None = None) -> str:
     bb = bb or steps._bb(run)
     text = dossier.render(bb, steps.load_content(run), steps.preview_base(run),
                           references=references(run.dir))
-    note = direction_note(bb) + scale_note(run)
+    note = direction_note(bb) + motion_note(run) + scale_note(run)
     if note and "## Build rules" in text:
         i = text.index("## Build rules")
         text = text[:i] + note.lstrip("\n") + "\n" + text[i:]
@@ -244,12 +274,19 @@ def placeholders(run: Run, bb: Blackboard) -> list[str]:
         aid, decision, kind = a["id"], a.get("decision") or "generate", steps._kind(a)
         if decision == "skip" or (kind == "logo" and decision == "wordmark"):
             continue
-        if aid in done and done[aid].kind.value == kind:
+        upload = run.dir / "uploads" / a["upload"] if a.get("upload") else None
+        # The owner's own file is copied fresh every time, never taken on trust
+        # from what sits at its name. A stand-in left there by an earlier pass
+        # — a run stopped mid-restyle, then answered "as_is" — was "already
+        # produced" by that test, and Core by Clare Smyth shipped fifteen grey
+        # rectangles where its photographs belonged.
+        owner_copy = upload is not None and (
+            decision == "as_is" or (decision == "upload" and kind in ("logo", "video")))
+        if aid in done and done[aid].kind.value == kind and not owner_copy:
             records.append(done[aid])
             continue
         base = dict(id=aid, section_id=a["section_id"], brief=a["brief"],
                     prominence=Prominence(a["prominence"]))
-        upload = run.dir / "uploads" / a["upload"] if a.get("upload") else None
         if upload is not None and decision == "upload" and kind in ("logo", "video"):
             dest = public / "assets" / f"{aid}{upload.suffix.lower() if kind == 'logo' else upload.suffix}"
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -426,6 +463,38 @@ def swap_in(run: Run, stand_ins: list[str]) -> list[str]:
     ws.put_dossier(run.project_id, dossier_for(run, bb))
     return missing
 
+# The build is one agent turn, and one turn that ends early used to fail the
+# stage. Measured on voiceowl, 2026-12-10, four failed builds in a row: twice
+# the model stopped answering mid-turn (Azure stalls, then 500s) after the agent
+# had already written files, and once the agent announced "I'll build the
+# complete page now" and ended its turn. Each was recoverable by saying so in
+# the same conversation; none was a reason to stop the run.
+BUILD_FOLLOW_UPS = 2
+
+BUILD_CONTINUE = (
+    "You ended your turn without changing any files, so nothing has been built yet. "
+    "Do the work now with your tools: write the site's files, and end your turn only "
+    "when the site is built. Do not describe what you are going to do — do it.")
+
+BUILD_RESUME = (
+    "The connection to the model dropped partway through your turn. Continue the build "
+    "from where it stopped: look at the files as they are now and finish the site.")
+
+
+def _follow_up(end: dict) -> tuple[str, str, float] | None:
+    """(message, note for the owner, seconds to wait first) when an ended turn
+    is worth continuing; None when it succeeded or must not be retried."""
+    if end.get("checkpoint") or end.get("reverted") or end.get("stopped"):
+        return None
+    if end.get("kind") == "error":
+        if "did not answer" not in str(end.get("text") or ""):
+            return None
+        return (BUILD_RESUME,
+                "the model stopped answering — continuing the build in 30 s", 30.0)
+    return (BUILD_CONTINUE,
+            "the agent ended its turn before building — asking it to continue", 0.0)
+
+
 def step_build(run: Run) -> Iterator[Event]:
     from sparrow import steps
     from sparrow.workshop.client import Workshop
@@ -447,13 +516,22 @@ def step_build(run: Run) -> Iterator[Event]:
                 + (f" · {len(stand_ins)} still being made" if stand_ins else ""))
 
     end: dict = {}
-    # With stand-ins in place there is nothing worth looking at yet: the look
-    # comes after the swap, in the same conversation.
-    for item in _turn(run, build_prompt(run, bb), Stage.BUILD, look=not stand_ins):
-        if isinstance(item, Event):
-            yield item
-        else:
-            end = item
+    message = build_prompt(run, bb)
+    for attempt in range(1 + BUILD_FOLLOW_UPS):
+        end = {}
+        # With stand-ins in place there is nothing worth looking at yet: the
+        # look comes after the swap, in the same conversation.
+        for item in _turn(run, message, Stage.BUILD, look=not stand_ins):
+            if isinstance(item, Event):
+                yield item
+            else:
+                end = item
+        nudge = _follow_up(end)
+        if nudge is None or attempt == BUILD_FOLLOW_UPS or run.stop_requested:
+            break
+        message, note, wait = nudge
+        yield Event(Stage.BUILD, "progress", note)
+        time.sleep(wait)
     if end.get("kind") == "error" or end.get("reverted") or not end.get("checkpoint"):
         raise RuntimeError("the agent did not produce a site that builds: "
                            + str(end.get("text") or end.get("reply") or "no change")[:300])
@@ -484,6 +562,87 @@ def step_build(run: Run) -> Iterator[Event]:
         {"handed_over_at": time.time(), "workshop": ws.url}))
     yield Event(Stage.BUILD, "done", str(end.get("reply") or "site built")[:400],
                 {"changed": end.get("changed", []), "checkpoint": end.get("checkpoint")})
+
+
+# ── follow-ups: the owner's material, after the first version ─────────────────
+
+FOLLOWUP = """The owner has looked at the first version of the site and answered the questions we held back until it existed. Apply exactly these changes and nothing else — the rest of the page stays as it is.
+
+{items}
+
+Real material wins over anything that stood in for it: put each file where its line says and take the stand-in out. A fact from the owner goes on the page in their words, in the section named. Then build, look at the page, and fix anything the new material made wrong — a crop that cuts the important part, text that no longer reads over an image, a layout that assumed a different shape."""
+
+
+def followup_message(run: Run, assets: dict[str, str],
+                     content: dict[str, str]) -> tuple[str, list[str]]:
+    """The owner's answers as one studio instruction, with their files pushed.
+
+    Returns (message, ids answered). Raises ValueError on an id that was not
+    asked, or an upload with no file behind it — a silently dropped answer is
+    the owner's real material lost.
+    """
+    from sparrow import steps
+    from sparrow.workshop.client import Workshop
+
+    follow = steps.load_followups(run)
+    asked = {o.get("asset_id") or o.get("ask_id"): o for o in follow.get("options", [])}
+    unknown = sorted((set(assets) | set(content)) - set(asked))
+    if unknown:
+        raise ValueError(f"not asked: {', '.join(unknown)}")
+    plan = {a["id"]: a for a in steps.merged_plan(run)}
+    ws = Workshop()
+    items: list[str] = []
+    done: list[str] = []
+
+    for aid, choice in assets.items():
+        o, a = asked[aid], plan.get(aid, {})
+        if choice == o.get("used") or choice == "skip":
+            continue                      # what the first version already does
+        where = f"the {o.get('section_id')} section"
+        if choice in ("upload", "as_is"):
+            name = a.get("upload")
+            f = run.dir / "uploads" / (name or "")
+            if not name or not f.is_file():
+                raise ValueError(f"{aid}: answered '{choice}' but no file was uploaded")
+            saved = ws.put_asset(run.project_id, f"owner-{name}", f.read_bytes(), replace=True)
+            src = saved.get("src") or saved.get("path")
+            if steps._kind(a) == "logo":
+                items.append(f"- The owner's logo is at src=\"{src}\". Use it in place of the "
+                             "name set as a wordmark, in the navigation and the footer. "
+                             "Never recolour it by redrawing; size it to the nav's height.")
+            else:
+                items.append(f"- The owner's own file for {where} is at src=\"{src}\" — "
+                             f"{o.get('brief', '')}. It replaces whatever image or "
+                             "placeholder sits in that slot now (or goes into it, if the "
+                             "slot was left empty).")
+        elif choice == "generate":
+            items.append(f"- {where}: there is no image here yet. Make one with "
+                         f"generate_asset ({'video' if steps._kind(a) == 'video' else 'image'}) "
+                         f"for this brief and place it: {o.get('brief', '')}")
+        done.append(aid)
+
+    for ask_id, text in content.items():
+        text = (text or "").strip()
+        if not text:
+            continue
+        o = asked[ask_id]
+        items.append(f"- {o.get('section_id')} section — the owner's real answer to "
+                     f"\"{o.get('question', '')}\": {text}\n  Put it on the page verbatim "
+                     "where that content belongs. It is theirs; do not rephrase it.")
+        done.append(ask_id)
+
+    return (FOLLOWUP.format(items="\n".join(items)) if items else ""), done
+
+
+def mark_followups(run: Run, answered: list[str]) -> None:
+    """Drop the answered questions; the follow-ups are done when none is left."""
+    from sparrow import steps
+
+    follow = steps.load_followups(run)
+    left = [o for o in follow.get("options", [])
+            if (o.get("asset_id") or o.get("ask_id")) not in set(answered)]
+    (run.dir / steps.FOLLOWUPS).write_text(json.dumps(
+        {"options": left, "answered": True}, indent=2))
 
 
 # ── verify ──────────────────────────────────────────────────────────────────
@@ -528,6 +687,7 @@ def findings(run: Run, bb: Blackboard) -> list:
                              {Path(a.path).name: (a.width, a.height) for a in bb.assets
                               if a.kind.value == "image" and a.width and a.height})
     out += guard.check_covered(page.get("covered", []))
+    out += guard.check_arrival(page.get("arrival") or {}, source_motion(run)[1])
     if bb.design_system and bb.design_system.motion:
         with tempfile.TemporaryDirectory(prefix="sparrow-motion-") as tmp:
             out += guard.check_motion(_pull(run, Path(tmp)), bb.design_system.motion)
@@ -587,7 +747,7 @@ def confirmed(run: Run, bb: Blackboard) -> set[str]:
 # that chased both cost $5.63 — more than the build — while the next round went
 # entirely on "Details", "Logs" and "Overview". A person decides those in
 # seconds; the gate shows them, and the studio can act on the answer.
-AUTO_FIX = {"link", "missing-asset", "unused-asset", "brand", "crop", "covered", "motion", "type"}
+AUTO_FIX = {"link", "missing-asset", "unused-asset", "brand", "crop", "covered", "motion", "arrival", "type"}
 
 
 def step_verify(run: Run) -> Iterator[Event]:
@@ -643,9 +803,14 @@ def step_verify(run: Run) -> Iterator[Event]:
                 {"findings": left, "for_owner": guard.as_dicts(claims)})
     words = sorted({w.strip() for f in claims
                     for w in f.detail.split(": ", 1)[-1].split(". ", 1)[0].split(",")})
+    follow = steps.load_followups(run)
+    waiting = [] if follow.get("answered") else follow.get("options", [])
     raise Halt(GateRequest(
         Stage.GATE_PREVIEW,
-        "The site is built. "
+        ("Your first version is ready. "
+         f"{len(waiting)} thing(s) on it only you can give us — your real images, "
+         "your logo, the facts we left out — are listed below. " if waiting else
+         "The site is built. ")
         + (f"{len(left)} check(s) still flag something"
            + (" (the agent looked and judged them fine)" if declined else "") + ": "
            + "; ".join(f"{f['kind']} — {f['detail'][:120]}" for f in left[:4]) + ". "

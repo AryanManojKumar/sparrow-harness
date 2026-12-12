@@ -1,0 +1,7 @@
+Three fixes, nothing else on the page should change:
+
+1. "Book a demo" must reach VoiceOwl for real. Every Book a demo button (nav, hero, closing band, FAQ "Book a demo", "Discuss your use case", "Discuss your requirements", "Let's talk RCM", "Discuss the case study") should be a plain link to https://voiceowl.ai/contact-us/ opening in a new tab. Remove the demo-brief dialog, its form and the download/copy-brief feature entirely.
+2. "Customer spotlight" and "Explore the customer story" should link to https://voiceowl.ai/case-studies/ in a new tab, and the story dialog should be removed.
+3. On mobile (below the md breakpoint) the hero picture's overlay heading "A natural conversation. A better next step." covers the woman's face. On mobile, place that heading below the picture (or at the bottom of it) so the face is never covered. Desktop stays exactly as it is.
+
+Rebuild and check it at 390px and 1440px.

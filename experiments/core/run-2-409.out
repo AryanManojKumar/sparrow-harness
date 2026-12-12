@@ -1,0 +1,10 @@
+18:00:06 +     0s  ── gate:assets begins
+18:00:06 +     0s  gate:assets · started · gate:assets …
+18:00:06 +     0s  gate:assets · done · decided without asking: 0 to generate, 8 left out, 0 invented line(s) withheld · 9 question(s) kept for after the first version
+18:00:06 +     0s  ── assets begins
+18:00:06 +     0s  assets · started · assets …
+18:00:06 +     0s  assets · done · nothing to make — the build starts now
+18:00:06 +     0s  ── build begins
+18:00:06 +     0s  build · started · build …
+18:00:06 +     1s  build · failed · WorkshopError: workshop 409: a studio turn is running  (client.py:46 in _check)
+failed: WorkshopError: workshop 409: a studio turn is running  (client.py:46 in _check)

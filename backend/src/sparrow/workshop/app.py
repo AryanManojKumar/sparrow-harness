@@ -90,6 +90,7 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
         if studio.busy(pid):
             raise HTTPException(409, "a studio turn is running")
         body = await request.body()
+        studio.forget(pid)          # a warm runtime would keep the old directory
         try:
             store.import_workspace(p, body)
         except store.StoreError as e:
@@ -127,6 +128,11 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
         if studio.busy(pid):
             raise HTTPException(409, "a studio turn is running")
         return studio_mod.build(cfg, p)
+
+    @app.post("/projects/{pid}/cancel", dependencies=guarded)
+    def cancel(pid: str) -> dict:
+        """Stop the running turn and roll its edits back (`Studio.cancel`)."""
+        return {"stopped": studio.cancel(pid)}
 
     @app.post("/projects/{pid}/turns", dependencies=guarded)
     def turn(pid: str, body: TurnBody) -> StreamingResponse:

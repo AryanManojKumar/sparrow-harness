@@ -529,6 +529,47 @@ export async function studioTurn(
   return readEvents<StudioEvent>(res, "studio", onEvent);
 }
 
+/** What the fast flow held back until the first version existed. Each option
+ *  is a material-gate option plus `used`: what the first version did instead
+ *  (generate | wordmark | skip | retracted). */
+export type Followups = {
+  waiting: boolean;
+  question: string;
+  options: (GateOption & { used?: string })[];
+};
+
+export async function getFollowups(projectId: string): Promise<Followups> {
+  const res = await fetch(`${API_URL}/projects/${projectId}/followups`);
+  return asJson<Followups>(res, "follow-ups");
+}
+
+/** Apply the owner's material to the first version. Streams like a studio
+ *  turn: the agent places every file and fact in one pass and looks once. */
+export async function answerFollowups(
+  projectId: string,
+  payload: GateAnswer,
+  onEvent: (e: StudioEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch(`${API_URL}/projects/${projectId}/followups`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ assets: payload.assets ?? {}, content: payload.content ?? {} }),
+    signal,
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    let detail = body;
+    try {
+      detail = JSON.parse(body).detail ?? body;
+    } catch {
+      // Not JSON: the raw body is the detail.
+    }
+    throw new Error(String(detail).slice(0, 300) || `follow-ups failed (${res.status})`);
+  }
+  return readEvents<StudioEvent>(res, "follow-ups", onEvent);
+}
+
 export type StudioIdeas = {
   suggestions: StudioSuggestion[];
   /** One comprehensive request that finishes the site — every page, every link. */

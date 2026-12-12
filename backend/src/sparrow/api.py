@@ -37,7 +37,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -300,6 +300,10 @@ class CreateProject(BaseModel):
     # One of `urls`, when the owner already knows which site the page should
     # follow. Otherwise the pipeline picks one from the brief.
     main_reference: str | None = None
+    # "fast": build the first version straight away — one direction, adopted
+    # without asking, every question about the owner's material asked after
+    # the page exists. "gated": three directions and the material gate first.
+    flow: Literal["fast", "gated"] = "fast"
 
     model_config = {"json_schema_extra": {"examples": [{
         "project_id": "acme",
@@ -536,6 +540,7 @@ def create_project(body: CreateProject) -> dict[str, Any]:
     (d / "urls.json").write_text(json.dumps(body.urls))
     if body.main_reference:
         (d / steps.MAIN_REFERENCE).write_text(body.main_reference.strip())
+    (d / steps.FLOW).write_text(body.flow)
     steps.make_workspace(_run_for(body.project_id), SCAFFOLD)
     return {"project_id": body.project_id, "stage": Stage.BRIEF.value}
 
@@ -739,23 +744,36 @@ def advance(pid: str) -> StreamingResponse:
 
 
 @app.post("/projects/{pid}/stop", tags=["run"],
-          summary="Stop the in-flight run at its next event")
+          summary="Stop the in-flight run, and any agent turn, now")
 def stop(pid: str) -> dict[str, Any]:
-    """Ask a running advance to stop.
+    """Stop a running advance, studio turn or follow-up.
 
     The only way to stop a run used to be killing the server, and that left an
     orphaned worker serving stale state on the same port — which then ran a
-    design stage nobody asked for. This is cooperative: the run stops at the
-    next event it reports, so no stage is cut off halfway through a write, and
-    the next /advance resumes from the same stage.
+    design stage nobody asked for. The run itself is cooperative: it stops at
+    the next event it reports, so no stage is cut off halfway through a write,
+    and the next /advance resumes from the same stage.
+
+    The agent is not cooperative and does not need to be. Its turn runs in the
+    workshop, on a thread built to outlive whoever was listening, so flagging
+    the run alone left a build spending for minutes after "stopped" and holding
+    the lock the resumed build then hit as 409. The workshop turn is cancelled
+    outright and its edits rolled back.
     """
     live = _LIVE.get(pid)
-    if live is None:
+    if live is not None:
+        live.run.stop_requested = True
+    agent = False
+    try:
+        agent = Workshop().cancel(pid)
+    except (WorkshopError, OSError, httpx.HTTPError):
+        pass                    # no workshop configured, or it is down: nothing to cancel
+    if live is None and not agent:
         raise HTTPException(409, "nothing is running for this project")
-    live.run.stop_requested = True
-    return {"project_id": pid, "stopping": True,
-            "note": "stops at the run's next event; a model call already in "
-                    "flight finishes first"}
+    return {"project_id": pid, "stopping": True, "agent_stopped": agent,
+            "note": ("the agent's turn was stopped and its edits discarded; "
+                     if agent else "") + ("the run stops at its next event"
+                                          if live is not None else "")}
 
 
 @app.get("/projects/{pid}/events", tags=["run"],
@@ -956,10 +974,14 @@ async def upload_asset(pid: str, asset_id: str,
 @app.post("/projects/{pid}/owner-images", tags=["run"],
           summary="Add another of the user's own images, beyond the planned slots")
 async def add_owner_image(pid: str, caption: str = Form(...),
-                          file: UploadFile = File(...)) -> dict[str, Any]:
+                          file: UploadFile = File(...),
+                          as_is: bool = Form(False)) -> dict[str, Any]:
     """More real material than the plan had slots for, captioned by the owner.
 
-    Answered `upload` already; it can be changed at the gate like any slot.
+    Answered `upload` already — or `as_is` when the owner says the picture is
+    already public, which ships it untouched (no scrub, no restyle). Either can
+    be changed at the gate like any slot. Can be posted with the prompt, before
+    the run has planned anything.
     """
     run = _run_for(pid)
     data = await file.read()
@@ -968,7 +990,8 @@ async def add_owner_image(pid: str, caption: str = Form(...),
     if len(data) > MAX_UPLOAD:
         raise HTTPException(413, f"image is larger than {MAX_UPLOAD // 1_000_000}MB")
     try:
-        entry = steps.add_owner_image(run, file.filename or "upload.png", data, caption)
+        entry = steps.add_owner_image(run, file.filename or "upload.png", data, caption,
+                                      as_is=as_is)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"asset_id": entry["id"], "stored": entry["upload"], "bytes": len(data)}
@@ -1225,6 +1248,71 @@ def studio_turn(pid: str, body: StudioTurn) -> StreamingResponse:
                 yield f"data: {json.dumps(ev)}\n\n"
         except (WorkshopError, OSError) as e:
             yield f"data: {json.dumps({'kind': 'error', 'text': str(e)})}\n\n"
+
+    return StreamingResponse(sse(), media_type="text/event-stream")
+
+
+class FollowupAnswer(BaseModel):
+    """The owner's material, after the first version. Same shape as the
+    material gate's answer: post files to /assets/{id} first."""
+
+    assets: dict[str, str] = {}     # asset_id -> upload | as_is | generate | wordmark | skip
+    content: dict[str, str] = {}    # ask_id -> the owner's real answer ("" keeps it out)
+
+
+@app.get("/projects/{pid}/followups", tags=["studio"],
+         summary="What the fast flow held back to ask once the first version exists")
+def get_followups(pid: str) -> dict[str, Any]:
+    """Each question carries `used` — what the first version did instead
+    (generate, wordmark, skip, retracted) — so the interface can say so."""
+    f = steps.load_followups(_run_for(pid))
+    waiting = [] if f.get("answered") else f.get("options", [])
+    return {"waiting": bool(waiting), "options": waiting,
+            "question": (f"{len(waiting)} thing(s) on this page only you can give us. "
+                         "Each one shows what the first version used instead."
+                         if waiting else "")}
+
+
+@app.post("/projects/{pid}/followups", tags=["studio"],
+          summary="Apply the owner's material to the first version (SSE stream)")
+def answer_followups(pid: str, body: FollowupAnswer) -> StreamingResponse:
+    """One studio turn carrying every answer at once, so the agent places the
+    files and facts together and looks at the page once. Answering with what
+    the first version already did (or `skip`) changes nothing and costs nothing."""
+    from sparrow import agent_build
+
+    run = _studio_ready(pid)
+    try:
+        message, done = agent_build.followup_message(run, body.assets, body.content)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except WorkshopError as e:
+        raise _relay(e)
+    if not message:
+        agent_build.mark_followups(run, done)
+        def nothing():
+            yield f"data: {json.dumps({'kind': 'done', 'reply': 'Nothing to change — the first version already does what you chose.', 'changed': []})}\n\n"
+        return StreamingResponse(nothing(), media_type="text/event-stream")
+
+    ws = _workshop()
+    try:
+        _handover(pid, run, ws)
+        events = ws.turn(pid, message, gateway.TOKENS.issue(pid))
+        first = next(events)
+    except WorkshopError as e:
+        raise _relay(e)
+
+    def sse():
+        yield f"data: {json.dumps(first)}\n\n"
+        ok = False
+        try:
+            for ev in events:
+                ok = ok or (ev.get("kind") == "done" and not ev.get("reverted"))
+                yield f"data: {json.dumps(ev)}\n\n"
+        except (WorkshopError, OSError) as e:
+            yield f"data: {json.dumps({'kind': 'error', 'text': str(e)})}\n\n"
+        if ok:      # a failed turn leaves the questions open to answer again
+            agent_build.mark_followups(run, done)
 
     return StreamingResponse(sse(), media_type="text/event-stream")
 

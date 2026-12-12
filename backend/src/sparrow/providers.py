@@ -72,6 +72,75 @@ def hedged(call, after: float):
         pool.shutdown(wait=False)
 
 
+# The backup route: VoiceOwl's hosted ElevenLabs adapter serves the same model
+# names as Azure. Measured 2026-12-10: Azure stalled and then answered 500 on
+# large calls for over twenty minutes while one-line calls went through. The
+# hedge above duplicates a stalled call onto the SAME outage; with a backup the
+# duplicate goes elsewhere. Text-only: the hosted adapter runs with images off
+# and tells the model it cannot see them, and a vision step (reader, inspector)
+# answering blind is worse than one that fails. See gateway.py for the agent's
+# side of the same route.
+BACKUP_BASE = os.environ.get("BACKUP_LLM_BASE_URL", "https://hawk.voiceowl.ai/mcp-elevenlabs/v1")
+BACKUP_HOLD = float(os.environ.get("BACKUP_HOLD", "300"))
+_backup = {"until": 0.0, "client": None}
+
+
+def backup_client():
+    # Opt-in until the hosted adapter is redeployed: its token counts are its
+    # own estimate (base64 counted as text) and it hangs rather than refuses
+    # when its origin is down. Measured 2026-12-10/11.
+    if (os.environ.get("BACKUP_LLM") or "off").lower() != "on":
+        return None
+    if _backup["client"] is None:
+        key = os.environ.get("ELEVENLABS_API_KEY") or os.environ.get("elevenlabs")
+        if not key:
+            return None
+        from openai import OpenAI
+        _backup["client"] = OpenAI(base_url=BACKUP_BASE, api_key=key,
+                                   timeout=CALL_TIMEOUT, max_retries=1)
+    return _backup["client"]
+
+
+def with_backup(primary, backup, after: float):
+    """Like `hedged`, but the duplicate goes to the backup route, and a primary
+    that fails outright is followed by the backup. Returns (result, route).
+    After the primary fails or stalls, the backup is tried first for
+    BACKUP_HOLD seconds, so a degraded upstream costs one wait, not one per call."""
+    import logging
+    import time as _time
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+    log = logging.getLogger("sparrow.backup")
+    if _time.time() < _backup["until"]:
+        try:
+            return backup(), "backup"
+        except Exception as e:
+            log.warning("backup failed (%s) during hold; trying primary", type(e).__name__)
+            return hedged(primary, after), "primary"
+
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="backup")
+    try:
+        first = pool.submit(primary)
+        done, _ = wait([first], timeout=after)
+        if done and first.exception() is None:
+            return first.result(), "primary"
+        _backup["until"] = _time.time() + BACKUP_HOLD
+        log.warning("primary %s; trying backup",
+                    "failed: " + type(first.exception()).__name__ if done else f"silent {after:.0f}s")
+        second = pool.submit(backup)
+        futures = {second: "backup"} if done else {first: "primary", second: "backup"}
+        pending, error = set(futures), first.exception() if done else None
+        while pending:
+            fin, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for f in fin:
+                if f.exception() is None:
+                    return f.result(), futures[f]
+                error = f.exception()
+        raise error  # type: ignore[misc]
+    finally:
+        pool.shutdown(wait=False)
+
+
 # Vision models downscale every image to ~1568px on the long edge before they
 # read it, so anything larger is bytes the model never sees. Measured on
 # mananshooter: two dayz.com video frames were 12-13 MB PNGs each, compose sent
@@ -142,10 +211,16 @@ MODELS: dict[str, dict[Tier, str]] = {
     # of nine sections, and everything downstream — a design director and a
     # builder both on better models — inherited that and could not undo it. A
     # weak agent upstream is not a saving.
+    #
+    # 2026-11-26: moved to the non-prod South India gateway, which serves
+    # gpt-5.4, gpt-5.4-mini, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol and
+    # gpt-6-luna (all six answered a probe). sol is finally on offer, so TOP is
+    # sol. CHEAP and MID stay on terra rather than mini or luna, for the reason
+    # above: a weak agent upstream is not a saving.
     "azure": {
-        Tier.CHEAP: "gpt-5.6-terra",
-        Tier.MID: "gpt-5.6-terra",
-        Tier.TOP: "gpt-5.6-terra",
+        Tier.CHEAP: "gpt-6.1-terra",
+        Tier.MID: "gpt-6.1-terra",
+        Tier.TOP: "gpt-6.1-sol",
     },
 }
 
@@ -301,6 +376,7 @@ class AnthropicProvider:
 class OpenAIProvider:
     name = "openai"
     _agent_name = "?"
+    has_backup = False      # the backup serves the azure catalogue's names
 
     def __init__(self) -> None:
         from openai import OpenAI
@@ -325,16 +401,25 @@ class OpenAIProvider:
                 "image_url": {"url": f"data:{mime};base64,{data}"},
             })
 
-        # The gpt-5.x line takes max_completion_tokens and rejects temperature.
+        # The gpt-5.x and gpt-6.x lines take max_completion_tokens and reject temperature.
         after = HEDGE_AFTER_BY_AGENT.get(getattr(self, "_agent_name", ""), HEDGE_AFTER)
-        r = hedged(lambda: self.client.chat.completions.create(
-            model=model,
-            max_completion_tokens=max_tokens,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": content},
-            ],
-        ), after)
+        def create(client):
+            return client.chat.completions.create(
+                model=model,
+                max_completion_tokens=max_tokens,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": content},
+                ],
+            )
+
+        backup = backup_client() if (self.has_backup and not images) else None
+        if backup is None:
+            r = hedged(lambda: create(self.client), after)
+        else:
+            r, route = with_backup(lambda: create(self.client), lambda: create(backup), after)
+            if route == "backup":
+                model = f"backup:{model}"
         u = r.usage
         cached = 0
         if u and getattr(u, "prompt_tokens_details", None):
@@ -348,15 +433,27 @@ class OpenAIProvider:
         )
 
 
-AZURE_APIM_DEFAULT_BASE = "https://voiceowl-ai-apim-gateway.azure-api.net/openai/v1"
+AZURE_APIM_DEFAULT_BASE = (
+    "https://voiceowl-non-prod-ai-apim-gateway-southindia.azure-api.net/southindia/openai/v1")
+
+
+def azure_headers(key: str) -> dict[str, str]:
+    """The subscription key under both header names APIM instances use.
+
+    The original gateway was configured for `api-key`; the South India one
+    takes only APIM's default, `Ocp-Apim-Subscription-Key`, and answers 401 to
+    the other. Each ignores the header it does not read, so sending both works
+    on either and a gateway move is a base-URL change, not a code change.
+    """
+    return {"api-key": key, "Ocp-Apim-Subscription-Key": key}
 
 
 class AzureAPIMProvider(OpenAIProvider):
     """The same wire format as OpenAI, behind VoiceOwl's API Management gateway.
 
     Two differences, both of which produce a 401 that reads like a bad key when
-    you get them wrong. The gateway authenticates on an `api-key` HEADER, not a
-    bearer token: send Authorization instead and APIM answers "missing
+    you get them wrong. The gateway authenticates on a subscription-key HEADER
+    (see `azure_headers`), not a bearer token: send Authorization instead and APIM answers "missing
     subscription key" — it never looks at the value. And the subscription key is
     32 hex characters; a UUID from the portal's Subscriptions blade is the
     subscription *id* and authenticates as nothing.
@@ -367,6 +464,7 @@ class AzureAPIMProvider(OpenAIProvider):
     """
 
     name = "azure"
+    has_backup = True
 
     def __init__(self) -> None:
         from openai import OpenAI
@@ -380,7 +478,7 @@ class AzureAPIMProvider(OpenAIProvider):
         # and means a misconfigured base_url fails loudly rather than leaking it
         # to whatever host was substituted.
         self.client = OpenAI(base_url=base, api_key=key,
-                             default_headers={"api-key": key},
+                             default_headers=azure_headers(key),
                              timeout=CALL_TIMEOUT, max_retries=CALL_RETRIES)
 
 

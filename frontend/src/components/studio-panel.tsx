@@ -17,6 +17,7 @@ import {
   Palette,
   RotateCcw,
   Sparkles,
+  Square,
   Type,
   Wand2,
   Wrench,
@@ -26,16 +27,22 @@ import {
 
 import { cn } from "@/lib/utils";
 import {
+  answerFollowups,
+  getFollowups,
   getStudioCheckpoints,
   getStudioSuggestions,
   studioRestore,
   studioTurn,
   studioUndo,
+  stopRun,
+  type Followups,
+  type GateAnswer,
   type StudioCheckpoint,
   type StudioIdeas,
   type StudioEvent,
   type StudioSuggestion,
 } from "@/lib/api";
+import { GatePanel } from "@/components/gate-panel";
 import { pageName, type PickedElement } from "@/components/preview-pane";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -503,6 +510,9 @@ export function StudioPanel({
   const [suggestError, setSuggestError] = useState(false);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [draft, setDraft] = useState("");
+  // What the first version was built without asking: the owner's own images,
+  // logo and facts, asked now that there is a page to point at.
+  const [followups, setFollowups] = useState<Followups | null>(null);
   // A tapped idea, shown as a card to confirm before anything runs.
   const [planned, setPlanned] = useState<StudioSuggestion | null>(null);
   const [undoing, setUndoing] = useState(false);
@@ -512,7 +522,23 @@ export function StudioPanel({
   // Drives the running timer in the activity header.
   const [now, setNow] = useState(() => Date.now());
 
-  const busy = turns.some((t) => t.state === "running") || undoing;
+  const turnRunning = turns.some((t) => t.state === "running");
+  const busy = turnRunning || undoing;
+  const [stopping, setStopping] = useState(false);
+  useEffect(() => {
+    if (!turnRunning) setStopping(false);
+  }, [turnRunning]);
+
+  // Ends the agent's turn now and keeps nothing it did — the turn's own stream
+  // then closes with "stopped on request".
+  async function stopTurn() {
+    setStopping(true);
+    try {
+      await stopRun(projectId);
+    } catch {
+      setStopping(false);
+    }
+  }
 
   function loadSuggestions() {
     setSuggestError(false);
@@ -531,6 +557,9 @@ export function StudioPanel({
 
   useEffect(() => {
     loadSuggestions();
+    getFollowups(projectId)
+      .then((f) => setFollowups(f.waiting ? f : null))
+      .catch(() => setFollowups(null));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
@@ -577,13 +606,26 @@ export function StudioPanel({
     setPlanned(null);
     setShowHistory(false);
     onClearAttachments?.();
+    await runTurn(text, attached, (onEvent) =>
+      studioTurn(projectId, text + attachmentContext(attached), onEvent)
+    );
+  }
+
+  /** One change, shown in the activity log as it streams — a typed request
+   *  or the owner's material from the follow-ups alike. */
+  async function runTurn(
+    text: string,
+    attached: PickedElement[],
+    call: (onEvent: (e: StudioEvent) => void) => Promise<void>
+  ): Promise<boolean> {
     setTurns((prev) => [
       ...prev,
       { message: text, attached, log: [], todos: [], state: "running", startedAt: Date.now() },
     ]);
     let ended = false;
+    let landed = false;
     try {
-      await studioTurn(projectId, text + attachmentContext(attached), (e) => {
+      await call((e) => {
         if (e.kind === "done") {
           ended = true;
           patchLast((t) => ({
@@ -594,6 +636,7 @@ export function StudioPanel({
             changed: e.changed,
             seconds: Math.round(e.seconds),
           }));
+          landed = !e.reverted;
           // Show the change where it happened, not wherever the preview was.
           if (e.checkpoint) onSiteChanged(changedPlaces(e.changed)[0]?.path);
           else if (e.reverted) onSiteChanged();
@@ -626,6 +669,19 @@ export function StudioPanel({
         reply: err instanceof Error ? err.message : String(err),
       }));
     }
+    return landed;
+  }
+
+  async function answerMaterial(payload: GateAnswer) {
+    if (busy) return;
+    const waiting = followups;
+    setFollowups(null);
+    setShowHistory(false);
+    const landed = await runTurn("Put my material on the site", [], (onEvent) =>
+      answerFollowups(projectId, payload, onEvent)
+    );
+    // A turn that did not land leaves the questions open to answer again.
+    if (!landed && waiting) setFollowups(waiting);
   }
 
   async function undo() {
@@ -734,6 +790,14 @@ export function StudioPanel({
         />
       ) : (
         <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4">
+          {followups && !busy && (
+            <FollowupsCard
+              projectId={projectId}
+              followups={followups}
+              onAnswer={answerMaterial}
+              onLater={() => setFollowups(null)}
+            />
+          )}
           {fresh && (
             <div className="mb-5">
               <h2 className="text-lg font-semibold tracking-tight text-foreground">
@@ -986,24 +1050,105 @@ export function StudioPanel({
             disabled={busy || Boolean(planned)}
             className="text-sm"
           />
-          <Button
-            type="submit"
-            size="icon"
-            disabled={busy || !draft.trim() || Boolean(planned)}
-            aria-label="Send"
-          >
-            {busy ? (
-              <Loader2 className="size-3.5 animate-spin" />
-            ) : (
-              <ArrowUp className="size-3.5" />
-            )}
-          </Button>
+          {turnRunning ? (
+            <Button
+              type="button"
+              size="icon"
+              variant="outline"
+              onClick={stopTurn}
+              disabled={stopping}
+              aria-label="Stop this change"
+              title="Stop now — nothing from this change is kept"
+            >
+              {stopping ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Square className="size-3 fill-current" />
+              )}
+            </Button>
+          ) : (
+            <Button
+              type="submit"
+              size="icon"
+              disabled={busy || !draft.trim() || Boolean(planned)}
+              aria-label="Send"
+            >
+              {busy ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <ArrowUp className="size-3.5" />
+              )}
+            </Button>
+          )}
         </div>
         <p className="mt-1.5 flex items-center gap-1 text-[11px] text-muted-foreground">
           <Clock className="size-3" /> Usually 1–3 minutes · Enter to send · every change can be
           undone
         </p>
       </form>
+    </div>
+  );
+}
+
+/** What the first version put in a slot the owner was never asked about. */
+const USED: Record<string, string> = {
+  generate: "a generated image",
+  wordmark: "your name set as text",
+  skip: "left out",
+  retracted: "nothing — this was left off the first version",
+};
+
+/** The questions the fast flow held back until the first version existed.
+ *  The material gate's own panel, starting from what that version used, so
+ *  "leave it as it is" is the answer already selected. */
+function FollowupsCard({
+  projectId,
+  followups,
+  onAnswer,
+  onLater,
+}: {
+  projectId: string;
+  followups: Followups;
+  onAnswer: (payload: GateAnswer) => void;
+  onLater: () => void;
+}) {
+  const options = followups.options.map((o) =>
+    o.kind === "fact"
+      ? // The draft was withheld from the page; offering it back as the
+        // pre-filled answer would put the invented line on it after all.
+        { ...o, draft: "", invented: USED.retracted }
+      : { ...o, brief: `${o.brief ?? ""} — first version: ${USED[o.used ?? ""] ?? o.used}` }
+  );
+  const initial: Record<string, string> = {};
+  for (const o of followups.options) {
+    if (o.asset_id && o.used && o.used !== "retracted") initial[o.asset_id] = o.used;
+  }
+  return (
+    <div className="mb-5">
+      <div className="mb-2 flex items-baseline justify-between gap-2">
+        <h2 className="text-lg font-semibold tracking-tight text-foreground">Make it yours</h2>
+        <button
+          type="button"
+          onClick={onLater}
+          className="text-xs text-muted-foreground hover:text-foreground"
+        >
+          Not now
+        </button>
+      </div>
+      <GatePanel
+        gate={{
+          awaiting: true,
+          gate: "gate:assets",
+          question: followups.question,
+          options,
+        }}
+        directions={null}
+        layout="compact"
+        projectId={projectId}
+        onAnswerGate={onAnswer}
+        initialDecisions={initial}
+        submitLabel="Put my material on the site"
+      />
     </div>
   );
 }

@@ -1,0 +1,33 @@
+12:54:25 created voiceowl-ai
+12:54:25 sources · started · sources …
+12:56:07 sources · failed · InternalServerError: Error code: 500 - {'statusCode': 500, 'message': 'Internal server error', 'activityId': 'c7fe086c-b9df-469d-8d67-82a785f2664b'}  (providers.py:330 in <lambda>)
+failed: InternalServerError: Error code: 500 - {'statusCode': 500, 'message': 'Internal server error', 'activityId': 'c7fe086c-b9df-469d-8d67-82a785f2664b'}  (providers.py:330 in <lambda>)
+13:52:15 sources · started · sources …
+13:54:50 sources · done · 12 sections · 10 blueprints
+13:54:50 design · started · design …
+13:56:28 design · progress · direction 1: The VoiceOwl conversation ribbon: a live, two-channel voice trac · $0.206
+13:58:02 design · progress · direction 2: The VoiceOwl action lenses: translucent, softly intersecting geo · $0.199
+13:59:47 design · progress · direction 3: The VoiceOwl script atlas: a living field of oversized, softly p · $0.207
+13:59:53 design · awaiting · Which direction should the site take?  (0 of 3 of your reference sites use a dark ground.)
+13:59:53 STOPPED at gate:design — saved gate JSON
+13:59:53 spent $1.1671 · preview http://localhost:3000/projects/voiceowl-ai/preview/
+14:00:10 content · started · content …
+14:01:12 content · done · copy drafted for 12 section(s) · 1 invented fact(s) to confirm
+14:01:12 gate:assets · started · gate:assets …
+14:01:12 gate:assets · awaiting · 2 image(s) go on this page — for each one: use your own file, have one generated, or leave it out. 1 line(s) of the copy state something about your business that we had to make up — confirm or correct them, or leave the draft as it is.
+14:01:12 STOPPED at gate:assets — saved gate JSON
+14:01:12 spent $1.1671 · preview http://localhost:3000/projects/voiceowl-ai/preview/
+14:01:44 assets · started · assets …
+14:01:48 assets · done · 1 image(s) being made while the agent builds — it starts on placeholders of the final size
+14:01:48 build · started · build …
+14:18:46 build · progress · agent: 40 model call(s), 1,627,863 tokens in (0 cached), 21,962 out · $8.798
+14:19:03 build · progress · agent: 1 model call(s), 73,936 tokens in (0 cached), 53 out · $0.371
+14:19:03 build · done · Built VoiceOwl’s complete responsive marketing site with an animated call illustration, interactive solution tabs, customer proof, security, leadership, and FAQs. The production build passes.
+
+The demo form prepares a downloadable brief; co
+14:19:03 verify · started · verify …
+14:21:02 verify · progress · agent: 16 model call(s), 463,225 tokens in (0 cached), 2,412 out · $2.389
+14:21:14 verify · done · 0 finding(s) left after 1 fix round(s) · 1 possible claim(s) for the owner
+14:21:14 verify · awaiting · The site is built. Every automatic check passed. Check these words on the page — if any is a name, number or fact you did not give us, remove it in the studio: Caller, Download, Explore, I’d, Prospect, VoiceOwl’s. Ship it, or keep editing i
+14:21:14 STOPPED at gate:preview — saved gate JSON
+14:21:14 spent $12.7251 · preview http://localhost:3000/projects/voiceowl-ai/preview/

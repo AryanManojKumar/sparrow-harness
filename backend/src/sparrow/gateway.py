@@ -50,7 +50,8 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
-from sparrow.providers import AZURE_APIM_DEFAULT_BASE, CACHE_READ_RATE, MODELS, PRICES, Tier
+from sparrow.providers import (AZURE_APIM_DEFAULT_BASE, CACHE_READ_RATE, MODELS, PRICES, Tier,
+                               azure_headers)
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
@@ -153,7 +154,7 @@ def upstream() -> Upstream:
     if name == "azure":
         key = os.environ.get("AZURE_APIM_KEY")
         base = os.environ.get("AZURE_APIM_BASE_URL", AZURE_APIM_DEFAULT_BASE)
-        headers = {"api-key": key or ""}
+        headers = azure_headers(key or "")
     elif name == "openai":
         key = os.environ.get("OPENAI_API_KEY")
         base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -169,9 +170,13 @@ def upstream() -> Upstream:
 
 def normalize(body: dict, model: str) -> dict:
     body = {**body, "model": model}
-    if model.startswith("gpt-5"):
+    if model.startswith(("gpt-5", "gpt-6")):
         if "max_tokens" in body:
             body.setdefault("max_completion_tokens", body.pop("max_tokens"))
+        # Azure's Responses API rejects a limit under 16; the studio runtime
+        # sends 1 for probes and compaction, which failed the whole turn.
+        if isinstance(body.get("max_completion_tokens"), int):
+            body["max_completion_tokens"] = max(16, body["max_completion_tokens"])
         body.pop("temperature", None)
     return body
 
@@ -195,6 +200,12 @@ def record_usage(pid: str, model: str, usage: dict) -> dict:
     output = int(usage.get("completion_tokens") or 0)
     pin, pout = PRICES.get(_provider(), PRICES["openai"])[Tier.TOP]
     cost = ((prompt - cached) * pin + cached * pin * CACHE_READ_RATE + output * pout) / 1e6
+    if model.startswith("backup:"):
+        # Billed in ElevenLabs credits, not dollars, and the hosted adapter's
+        # token counts are its own estimate (it counted base64 images as text:
+        # 495k "input" for a 50k call). Tokens are kept as reported; dollars
+        # are not invented from them.
+        cost = 0.0
     row = {"ts": time.time(), "pid": pid, "model": model, "input": prompt,
            "cached": cached, "output": output, "cost": round(cost, 6)}
     with _usage_lock:
@@ -237,6 +248,105 @@ def usage_in_stream(tail: bytes) -> dict | None:
     return found
 
 
+# ── backup route ───────────────────────────────────────────────────────────
+# Measured on the voiceowl build of 2026-12-10: Azure went silent on large agent
+# calls — three 120 s stalls in one turn, then four 500s, and the build failed
+# with the model "not answering", while a one-line call answered in 6 s. A retry
+# against the same upstream is a bet on the same outage. So a call that Azure
+# has not started answering within FIRST_BYTE_WAIT, or answers with 5xx/429, is
+# sent to the backup instead: VoiceOwl's hosted ElevenLabs adapter, which serves
+# the same model names. After a failover the backup is tried FIRST for
+# BACKUP_HOLD seconds, so a degraded Azure costs one wait, not one per call.
+#
+# The hosted adapter runs with images off: it replaces each image with a note
+# that the model cannot see it. The agent keeps working on code, honestly blind
+# to pictures. That is why this is a backup, not a second primary.
+
+BACKUP_BASE = os.environ.get("BACKUP_LLM_BASE_URL", "https://hawk.voiceowl.ai/mcp-elevenlabs/v1")
+FIRST_BYTE_WAIT = float(os.environ.get("GATEWAY_FIRST_BYTE_WAIT", "60"))
+BACKUP_HOLD = float(os.environ.get("GATEWAY_BACKUP_HOLD", "300"))
+_backup_until = 0.0
+
+
+def backup_upstream(model: str) -> Upstream | None:
+    # Opt-in until the hosted adapter is redeployed: its token counts are its
+    # own estimate (base64 counted as text) and it hangs rather than refuses
+    # when its origin is down. Measured 2026-12-10/11.
+    if (os.environ.get("BACKUP_LLM") or "off").lower() != "on":
+        return None
+    key = os.environ.get("ELEVENLABS_API_KEY") or os.environ.get("elevenlabs")
+    if not key:
+        return None
+    return Upstream(BACKUP_BASE.rstrip("/"), {"authorization": f"Bearer {key}"}, model)
+
+
+def _log(msg: str) -> None:
+    print(f"{time.strftime('%H:%M:%S')}   gateway  {msg}", flush=True)
+
+
+async def _open(up: Upstream, payload: dict):
+    """Send to one upstream and wait for the first body bytes.
+
+    Returns (response, first chunk, iterator over the rest). Headers alone are
+    not an answer: the stalls this guards against sent nothing at all.
+    """
+    req = _http().build_request(
+        "POST", f"{up.base}/chat/completions", json={**payload, "model": up.model},
+        headers={**up.headers, "content-type": "application/json"})
+    r = await _http().send(req, stream=True)
+    try:
+        it = r.aiter_raw()
+        first = await anext(it, b"")
+    except BaseException:
+        await r.aclose()
+        raise
+    return r, first, it
+
+
+async def open_with_failover(primary: Upstream, backup: Upstream | None, payload: dict):
+    """(upstream, response, first chunk, rest) from whichever route answers, or
+    a Response carrying the last error when none does."""
+    import asyncio
+
+    global _backup_until
+    routes = [(primary, "azure"), (backup, "backup")] if backup else [(primary, "azure")]
+    if backup and time.time() < _backup_until:
+        routes.reverse()
+    last: Response | None = None
+    for i, (up, name) in enumerate(routes):
+        wait = FIRST_BYTE_WAIT if (name == "azure" and len(routes) > 1) else None
+        t0 = time.time()
+        try:
+            r, first, rest = await asyncio.wait_for(_open(up, payload), wait)
+        except (asyncio.TimeoutError, httpx.TransportError) as e:
+            why = (f"no answer in {wait:.0f}s" if isinstance(e, asyncio.TimeoutError)
+                   else f"{type(e).__name__}")
+            last = Response(json.dumps({"error": {"message": f"{name}: {why}",
+                                                  "type": "upstream_error"}}),
+                            status_code=504, media_type="application/json")
+        else:
+            if r.status_code < 400 or (r.status_code < 500 and r.status_code != 429):
+                if r.status_code < 400:
+                    _log(f"{name} first byte {time.time() - t0:.1f}s")
+                if r.status_code >= 400:   # a request error: no route will do better
+                    err = first + b"".join([c async for c in rest])
+                    await r.aclose()
+                    return Response(err, status_code=r.status_code,
+                                    media_type=r.headers.get("content-type", "application/json"))
+                return up, r, first, rest
+            err = first + b"".join([c async for c in rest])
+            await r.aclose()
+            why = f"HTTP {r.status_code}"
+            last = Response(err, status_code=r.status_code,
+                            media_type=r.headers.get("content-type", "application/json"))
+        if name == "azure" and backup:
+            _backup_until = time.time() + BACKUP_HOLD
+        if i + 1 < len(routes):
+            _log(f"{name} failed ({why}) → trying {routes[i + 1][1]}")
+    assert last is not None
+    return last
+
+
 router = APIRouter(prefix="/llm/v1", tags=["gateway"], include_in_schema=False)
 _client: httpx.AsyncClient | None = None
 
@@ -261,24 +371,26 @@ async def chat_completions(request: Request) -> Response:
         raise HTTPException(400, "body is not JSON")
     if body.get("model") != STUDIO_MODEL:
         raise HTTPException(400, f"only the {STUDIO_MODEL!r} model is served here")
-    up = upstream()
-    payload = normalize(body, up.model)
+    primary = upstream()
+    payload = normalize(body, primary.model)
     if payload.get("stream"):
         payload.setdefault("stream_options", {"include_usage": True})
-    req = _http().build_request(
-        "POST", f"{up.base}/chat/completions", json=payload,
-        headers={**up.headers, "content-type": "application/json"})
-    r = await _http().send(req, stream=True)
-    if r.status_code >= 400:
-        err = await r.aread()
-        await r.aclose()
-        return Response(err, status_code=r.status_code,
-                        media_type=r.headers.get("content-type", "application/json"))
+    opened = await open_with_failover(primary, backup_upstream(primary.model), payload)
+    if isinstance(opened, Response):
+        return opened
+    up, r, first, rest = opened
 
     async def relay():
         tail = b""
+
+        async def chunks():
+            if first:
+                yield first
+            async for c in rest:
+                yield c
+
         try:
-            async for chunk in r.aiter_raw():
+            async for chunk in chunks():
                 # The tail is enough for a stream (usage is its last event); a
                 # plain response is one JSON body and must be read whole.
                 tail = (tail + chunk)[-32768:] if payload.get("stream") else tail + chunk
@@ -289,7 +401,8 @@ async def chat_completions(request: Request) -> Response:
                 usage = (usage_in_stream(tail) if payload.get("stream")
                          else json.loads(tail).get("usage"))
                 if usage:
-                    record_usage(pid, up.model, usage)
+                    record_usage(pid, up.model if up is primary else f"backup:{up.model}",
+                                 usage)
             except (ValueError, AttributeError, OSError):
                 pass        # accounting never fails a request
 

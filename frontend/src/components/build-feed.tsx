@@ -327,7 +327,7 @@ export function BuildFeed({
                 type="button"
                 onClick={onStop}
                 aria-label="Stop the run"
-                title="Stops at the run's next step; Resume continues from the same stage"
+                title="Stops now — the agent's work in progress is discarded; Resume continues from the same stage"
                 className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-secondary text-foreground transition-colors hover:bg-muted"
               >
                 <Square className="size-3 fill-current" />
