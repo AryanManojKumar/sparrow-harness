@@ -72,6 +72,75 @@ def hedged(call, after: float):
         pool.shutdown(wait=False)
 
 
+# The backup route: VoiceOwl's hosted ElevenLabs adapter serves the same model
+# names as Azure. Measured 2026-12-10: Azure stalled and then answered 500 on
+# large calls for over twenty minutes while one-line calls went through. The
+# hedge above duplicates a stalled call onto the SAME outage; with a backup the
+# duplicate goes elsewhere. Text-only: the hosted adapter runs with images off
+# and tells the model it cannot see them, and a vision step (reader, inspector)
+# answering blind is worse than one that fails. See gateway.py for the agent's
+# side of the same route.
+BACKUP_BASE = os.environ.get("BACKUP_LLM_BASE_URL", "https://hawk.voiceowl.ai/mcp-elevenlabs/v1")
+BACKUP_HOLD = float(os.environ.get("BACKUP_HOLD", "300"))
+_backup = {"until": 0.0, "client": None}
+
+
+def backup_client():
+    # Opt-in until the hosted adapter is redeployed: its token counts are its
+    # own estimate (base64 counted as text) and it hangs rather than refuses
+    # when its origin is down. Measured 2026-12-10/11.
+    if (os.environ.get("BACKUP_LLM") or "off").lower() != "on":
+        return None
+    if _backup["client"] is None:
+        key = os.environ.get("ELEVENLABS_API_KEY") or os.environ.get("elevenlabs")
+        if not key:
+            return None
+        from openai import OpenAI
+        _backup["client"] = OpenAI(base_url=BACKUP_BASE, api_key=key,
+                                   timeout=CALL_TIMEOUT, max_retries=1)
+    return _backup["client"]
+
+
+def with_backup(primary, backup, after: float):
+    """Like `hedged`, but the duplicate goes to the backup route, and a primary
+    that fails outright is followed by the backup. Returns (result, route).
+    After the primary fails or stalls, the backup is tried first for
+    BACKUP_HOLD seconds, so a degraded upstream costs one wait, not one per call."""
+    import logging
+    import time as _time
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+    log = logging.getLogger("sparrow.backup")
+    if _time.time() < _backup["until"]:
+        try:
+            return backup(), "backup"
+        except Exception as e:
+            log.warning("backup failed (%s) during hold; trying primary", type(e).__name__)
+            return hedged(primary, after), "primary"
+
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="backup")
+    try:
+        first = pool.submit(primary)
+        done, _ = wait([first], timeout=after)
+        if done and first.exception() is None:
+            return first.result(), "primary"
+        _backup["until"] = _time.time() + BACKUP_HOLD
+        log.warning("primary %s; trying backup",
+                    "failed: " + type(first.exception()).__name__ if done else f"silent {after:.0f}s")
+        second = pool.submit(backup)
+        futures = {second: "backup"} if done else {first: "primary", second: "backup"}
+        pending, error = set(futures), first.exception() if done else None
+        while pending:
+            fin, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for f in fin:
+                if f.exception() is None:
+                    return f.result(), futures[f]
+                error = f.exception()
+        raise error  # type: ignore[misc]
+    finally:
+        pool.shutdown(wait=False)
+
+
 # Vision models downscale every image to ~1568px on the long edge before they
 # read it, so anything larger is bytes the model never sees. Measured on
 # mananshooter: two dayz.com video frames were 12-13 MB PNGs each, compose sent
@@ -307,6 +376,7 @@ class AnthropicProvider:
 class OpenAIProvider:
     name = "openai"
     _agent_name = "?"
+    has_backup = False      # the backup serves the azure catalogue's names
 
     def __init__(self) -> None:
         from openai import OpenAI
@@ -333,14 +403,23 @@ class OpenAIProvider:
 
         # The gpt-5.x and gpt-6.x lines take max_completion_tokens and reject temperature.
         after = HEDGE_AFTER_BY_AGENT.get(getattr(self, "_agent_name", ""), HEDGE_AFTER)
-        r = hedged(lambda: self.client.chat.completions.create(
-            model=model,
-            max_completion_tokens=max_tokens,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": content},
-            ],
-        ), after)
+        def create(client):
+            return client.chat.completions.create(
+                model=model,
+                max_completion_tokens=max_tokens,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": content},
+                ],
+            )
+
+        backup = backup_client() if (self.has_backup and not images) else None
+        if backup is None:
+            r = hedged(lambda: create(self.client), after)
+        else:
+            r, route = with_backup(lambda: create(self.client), lambda: create(backup), after)
+            if route == "backup":
+                model = f"backup:{model}"
         u = r.usage
         cached = 0
         if u and getattr(u, "prompt_tokens_details", None):
@@ -385,6 +464,7 @@ class AzureAPIMProvider(OpenAIProvider):
     """
 
     name = "azure"
+    has_backup = True
 
     def __init__(self) -> None:
         from openai import OpenAI
