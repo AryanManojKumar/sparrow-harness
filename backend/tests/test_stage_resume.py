@@ -138,3 +138,20 @@ def test_stop_with_nothing_running_says_so(paths, monkeypatch):
 
     monkeypatch.setattr(api, "Workshop", Shop)
     assert TestClient(api.app).post("/projects/p1/stop").status_code == 409
+
+
+def test_the_preview_gate_raised_by_verify_survives_a_restart(paths):
+    """VERIFY raises the preview gate while the pointer still says verify; the
+    restore deleted it as belonging to another stage."""
+    import json
+
+    api, bb_path = paths
+    Store(bb_path).set_stage("verify")
+    (bb_path.parent / "pending.json").write_text(json.dumps({
+        "gate": "gate:preview", "question": "Ship it?",
+        "options": [{"choice": "approve"}], "artifacts": []}))
+    api._RUNS.clear()                      # the restart
+    run = api._run_for("p1")
+    run.restore_pending()
+    assert run.pending is not None and run.pending.gate is Stage.GATE_PREVIEW
+    assert (bb_path.parent / "pending.json").is_file()

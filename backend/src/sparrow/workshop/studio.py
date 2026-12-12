@@ -375,6 +375,17 @@ class Studio:
     def busy(self, pid: str) -> bool:
         return self._lock(pid).locked()
 
+    def forget(self, pid: str) -> None:
+        """Close an idle runtime whose workspace is about to be replaced.
+
+        The jail binds the workspace DIRECTORY, and an import deletes and
+        recreates it. Measured on the voiceowl resume of 2026-12-10: the warm
+        runtime from the failed attempt kept the deleted directory, so the next
+        turn read "src/app/page.tsx: not found" and every shell call was refused
+        for want of a working directory — a build running blind on a stale mount.
+        """
+        self._close(pid)
+
     def cancel(self, pid: str) -> bool:
         """Stop the running turn now, and keep nothing it did.
 

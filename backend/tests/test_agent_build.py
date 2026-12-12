@@ -593,3 +593,17 @@ def test_an_owner_photo_replaces_a_stand_in_left_by_an_earlier_pass(project, mon
     steps.record_asset_decisions(project, {"hero-1": "generate", "owner-1": "as_is"})
     agent_build.placeholders(project, steps._bb(project))
     assert not agent_build._still_stand_in(shot), "the owner's photo is copied in"
+
+
+def test_a_turn_that_built_nothing_is_continued_not_failed():
+    from sparrow.agent_build import BUILD_CONTINUE, BUILD_RESUME, _follow_up
+
+    announced = {"kind": "done", "reply": "I'll build the complete page now.", "checkpoint": None}
+    assert _follow_up(announced)[0] == BUILD_CONTINUE
+    dropped = {"kind": "error", "text": "the model did not answer — it may be rate-limited"}
+    assert _follow_up(dropped)[0] == BUILD_RESUME
+    # Not retried: success, a change that broke the site, a stop, a real error.
+    assert _follow_up({"kind": "done", "checkpoint": "abc"}) is None
+    assert _follow_up({"kind": "done", "checkpoint": None, "reverted": True}) is None
+    assert _follow_up({"kind": "error", "stopped": True, "text": "stopped on request"}) is None
+    assert _follow_up({"kind": "error", "text": "KeyError: 'x'"}) is None

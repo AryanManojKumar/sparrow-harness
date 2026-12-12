@@ -296,8 +296,14 @@ def test_gateway_refuses_bad_tokens_and_other_models(gw):
 # ── workshop api ────────────────────────────────────────────────────────────
 
 class _FakeStudio:
+    def __init__(self):
+        self.forgotten = []
+
     def busy(self, pid):
         return False
+
+    def forget(self, pid):
+        self.forgotten.append(pid)
 
 
 @pytest.fixture
@@ -327,6 +333,19 @@ def test_workshop_import_then_history_and_preview_guard(shop, tmp_path):
     assert client.get("/projects/site-1/preview/%2e%2e/%2e%2e/workshop.env",
                       headers=auth).status_code in (400, 403, 404)
     assert client.get("/projects/BAD..ID/checkpoints", headers=auth).status_code in (400, 404)
+
+
+def test_importing_a_workspace_closes_the_runtime_bound_to_the_old_one(tmp_path):
+    """The jail binds the directory an import deletes; a warm runtime from the
+    previous attempt would read and write a directory that no longer exists."""
+    fake = _FakeStudio()
+    cfg = WorkshopConfig(root=tmp_path / "root", token="t" * 32, deps=tmp_path,
+                         node=tmp_path, llm_url="http://office/llm/v1")
+    client = TestClient(create_app(cfg, studio=fake))
+    r = client.put("/projects/site-1/workspace", headers={"authorization": "Bearer " + "t" * 32},
+                   content=store.pack(_site(tmp_path)))
+    assert r.status_code == 200
+    assert fake.forgotten == ["site-1"]
 
 
 def test_routes_lists_owner_pages_only(tmp_path):
@@ -478,3 +497,19 @@ def test_a_runtime_that_dies_unasked_is_an_error_not_a_stop(tmp_path, monkeypatc
     t.join(5)
     assert events[-1]["kind"] == "error" and not events[-1].get("stopped")
     assert "BrokenPipeError" in events[-1]["text"]
+
+
+def test_a_new_workspace_starts_a_new_conversation(tmp_path):
+    """A resumed build read its own 'workspace unavailable' turns and ended
+    with 'I'll build now'; the old conversation is set aside, not resumed."""
+    cfg = WorkshopConfig(root=tmp_path / "root", token="t" * 32, deps=tmp_path,
+                         node=tmp_path, llm_url="http://office/llm/v1")
+    proj = store.Project("site-1", cfg.root / "site-1")
+    archive = store.pack(_site(tmp_path))
+    store.import_workspace(proj, archive)
+    old = proj.home / "sessions" / "x" / "studio"
+    old.mkdir(parents=True)
+    (old / "session.v4.jsonl.zstd").write_bytes(b"old")
+    store.import_workspace(proj, archive)
+    assert not (proj.home / "sessions").exists()
+    assert (proj.home / "sessions.prev" / "x" / "studio" / "session.v4.jsonl.zstd").is_file()

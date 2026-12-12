@@ -233,6 +233,16 @@ def import_workspace(proj: Project, archive: bytes) -> None:
     # binds the real one over it.
     (proj.workspace / "node_modules").mkdir(exist_ok=True)
     proj.home.mkdir(exist_ok=True)
+    # A new workspace is a new build, and the agent's conversation was about the
+    # old one. Measured on the voiceowl resume of 2026-12-10: the resumed agent
+    # read its own "the workspace is unavailable" turns, answered "the workspace
+    # is available again, I'll build now" and ended the turn having built
+    # nothing. The last conversation is kept beside it for debugging.
+    sessions = proj.home / "sessions"
+    if sessions.is_dir():
+        prev = proj.home / "sessions.prev"
+        shutil.rmtree(prev, ignore_errors=True)
+        sessions.rename(prev)
     if not proj.git_dir.is_dir():
         _git(proj, "init", "-q")
     _write_exclude(proj)

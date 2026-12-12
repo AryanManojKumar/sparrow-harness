@@ -90,6 +90,7 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
         if studio.busy(pid):
             raise HTTPException(409, "a studio turn is running")
         body = await request.body()
+        studio.forget(pid)          # a warm runtime would keep the old directory
         try:
             store.import_workspace(p, body)
         except store.StoreError as e:

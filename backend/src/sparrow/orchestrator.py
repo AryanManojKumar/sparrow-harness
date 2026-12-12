@@ -191,7 +191,11 @@ class Run:
         except (ValueError, KeyError, TypeError):
             self.pending_path.unlink(missing_ok=True)
             return
-        if gate is self.stage:
+        # A step may raise the NEXT stage's gate while the pointer still names
+        # it: VERIFY asks the preview question and `resolve` moves past it.
+        # Measured on voiceowl: matching the current stage only deleted the
+        # open preview gate on the first restart after a finished build.
+        if gate in (self.stage, next_stage(self.stage)):
             self.pending = GateRequest(gate, str(d.get("question", "")),
                                        list(d.get("options") or []),
                                        list(d.get("artifacts") or []))

@@ -463,6 +463,38 @@ def swap_in(run: Run, stand_ins: list[str]) -> list[str]:
     ws.put_dossier(run.project_id, dossier_for(run, bb))
     return missing
 
+# The build is one agent turn, and one turn that ends early used to fail the
+# stage. Measured on voiceowl, 2026-12-10, four failed builds in a row: twice
+# the model stopped answering mid-turn (Azure stalls, then 500s) after the agent
+# had already written files, and once the agent announced "I'll build the
+# complete page now" and ended its turn. Each was recoverable by saying so in
+# the same conversation; none was a reason to stop the run.
+BUILD_FOLLOW_UPS = 2
+
+BUILD_CONTINUE = (
+    "You ended your turn without changing any files, so nothing has been built yet. "
+    "Do the work now with your tools: write the site's files, and end your turn only "
+    "when the site is built. Do not describe what you are going to do — do it.")
+
+BUILD_RESUME = (
+    "The connection to the model dropped partway through your turn. Continue the build "
+    "from where it stopped: look at the files as they are now and finish the site.")
+
+
+def _follow_up(end: dict) -> tuple[str, str, float] | None:
+    """(message, note for the owner, seconds to wait first) when an ended turn
+    is worth continuing; None when it succeeded or must not be retried."""
+    if end.get("checkpoint") or end.get("reverted") or end.get("stopped"):
+        return None
+    if end.get("kind") == "error":
+        if "did not answer" not in str(end.get("text") or ""):
+            return None
+        return (BUILD_RESUME,
+                "the model stopped answering — continuing the build in 30 s", 30.0)
+    return (BUILD_CONTINUE,
+            "the agent ended its turn before building — asking it to continue", 0.0)
+
+
 def step_build(run: Run) -> Iterator[Event]:
     from sparrow import steps
     from sparrow.workshop.client import Workshop
@@ -484,13 +516,22 @@ def step_build(run: Run) -> Iterator[Event]:
                 + (f" · {len(stand_ins)} still being made" if stand_ins else ""))
 
     end: dict = {}
-    # With stand-ins in place there is nothing worth looking at yet: the look
-    # comes after the swap, in the same conversation.
-    for item in _turn(run, build_prompt(run, bb), Stage.BUILD, look=not stand_ins):
-        if isinstance(item, Event):
-            yield item
-        else:
-            end = item
+    message = build_prompt(run, bb)
+    for attempt in range(1 + BUILD_FOLLOW_UPS):
+        end = {}
+        # With stand-ins in place there is nothing worth looking at yet: the
+        # look comes after the swap, in the same conversation.
+        for item in _turn(run, message, Stage.BUILD, look=not stand_ins):
+            if isinstance(item, Event):
+                yield item
+            else:
+                end = item
+        nudge = _follow_up(end)
+        if nudge is None or attempt == BUILD_FOLLOW_UPS or run.stop_requested:
+            break
+        message, note, wait = nudge
+        yield Event(Stage.BUILD, "progress", note)
+        time.sleep(wait)
     if end.get("kind") == "error" or end.get("reverted") or not end.get("checkpoint"):
         raise RuntimeError("the agent did not produce a site that builds: "
                            + str(end.get("text") or end.get("reply") or "no change")[:300])
