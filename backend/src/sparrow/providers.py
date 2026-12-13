@@ -73,23 +73,30 @@ def hedged(call, after: float):
 
 
 # The backup route: VoiceOwl's hosted ElevenLabs adapter serves the same model
-# names as Azure. Measured 2026-12-10: Azure stalled and then answered 500 on
-# large calls for over twenty minutes while one-line calls went through. The
-# hedge above duplicates a stalled call onto the SAME outage; with a backup the
-# duplicate goes elsewhere. Text-only: the hosted adapter runs with images off
-# and tells the model it cannot see them, and a vision step (reader, inspector)
-# answering blind is worse than one that fails. See gateway.py for the agent's
-# side of the same route.
+# names as Azure, so a call answered there is the same model on another road.
+# Text-only: the hosted adapter runs with images off and tells the model it
+# cannot see them, and a vision step (reader, inspector) answering blind is
+# worse than one that waits. A call switches when Azure errors, refuses
+# (429/403 are what an exhausted budget most likely looks like) or has not
+# answered by the time its kind normally would — the same moment `hedged`
+# used to send a second copy to Azure; the copy now goes to ElevenLabs credits
+# instead. The backup has its own time limit and rest period: on 2026-12-11 its
+# origin went down and every call to it hung instead of failing. See gateway.py
+# for the build agent's side of the same route.
 BACKUP_BASE = os.environ.get("BACKUP_LLM_BASE_URL", "https://hawk.voiceowl.ai/mcp-elevenlabs/v1")
 BACKUP_HOLD = float(os.environ.get("BACKUP_HOLD", "300"))
-_backup = {"until": 0.0, "client": None}
+BACKUP_REST = float(os.environ.get("BACKUP_REST", "300"))
+BACKUP_TIMEOUT = float(os.environ.get("BACKUP_TIMEOUT", "120"))
+SWITCH_STATUSES = {401, 402, 403, 429}
+_backup = {"until": 0.0, "rest": 0.0, "client": None}
 
 
 def backup_client():
-    # Opt-in until the hosted adapter is redeployed: its token counts are its
-    # own estimate (base64 counted as text) and it hangs rather than refuses
-    # when its origin is down. Measured 2026-12-10/11.
-    if (os.environ.get("BACKUP_LLM") or "off").lower() != "on":
+    import time as _time
+
+    if (os.environ.get("BACKUP_LLM") or "on").lower() == "off":
+        return None
+    if _time.time() < _backup["rest"]:
         return None
     if _backup["client"] is None:
         key = os.environ.get("ELEVENLABS_API_KEY") or os.environ.get("elevenlabs")
@@ -97,33 +104,56 @@ def backup_client():
             return None
         from openai import OpenAI
         _backup["client"] = OpenAI(base_url=BACKUP_BASE, api_key=key,
-                                   timeout=CALL_TIMEOUT, max_retries=1)
+                                   timeout=BACKUP_TIMEOUT, max_retries=0)
     return _backup["client"]
 
 
+def switchable(e: BaseException) -> bool:
+    """A failure another route might not have — not a bad request."""
+    try:
+        import openai
+    except ImportError:  # pragma: no cover
+        openai = None
+    if openai is not None:
+        if isinstance(e, openai.APIConnectionError):     # includes timeouts
+            return True
+        if isinstance(e, openai.APIStatusError):
+            return e.status_code >= 500 or e.status_code in SWITCH_STATUSES
+    return isinstance(e, (TimeoutError, ConnectionError))
+
+
 def with_backup(primary, backup, after: float):
-    """Like `hedged`, but the duplicate goes to the backup route, and a primary
-    that fails outright is followed by the backup. Returns (result, route).
-    After the primary fails or stalls, the backup is tried first for
-    BACKUP_HOLD seconds, so a degraded upstream costs one wait, not one per call."""
+    """Run `primary`; switch to `backup` when it fails in a way another route
+    might not, or has not answered after `after` seconds. Returns (result,
+    route). The primary is never cancelled — it was already sent — and the
+    first answer wins. After the primary fails or stalls, the backup is tried
+    FIRST for BACKUP_HOLD seconds; after the backup fails it rests BACKUP_REST."""
     import logging
     import time as _time
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
     log = logging.getLogger("sparrow.backup")
+
+    def rest_backup(e: BaseException) -> None:
+        _backup["rest"] = _time.time() + BACKUP_REST
+        log.warning("backup failed (%s); resting it %.0fs", type(e).__name__, BACKUP_REST)
+
     if _time.time() < _backup["until"]:
         try:
             return backup(), "backup"
         except Exception as e:
-            log.warning("backup failed (%s) during hold; trying primary", type(e).__name__)
+            rest_backup(e)
             return hedged(primary, after), "primary"
 
     pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="backup")
     try:
         first = pool.submit(primary)
         done, _ = wait([first], timeout=after)
-        if done and first.exception() is None:
-            return first.result(), "primary"
+        if done:
+            if first.exception() is None:
+                return first.result(), "primary"
+            if not switchable(first.exception()):
+                raise first.exception()  # type: ignore[misc]
         _backup["until"] = _time.time() + BACKUP_HOLD
         log.warning("primary %s; trying backup",
                     "failed: " + type(first.exception()).__name__ if done else f"silent {after:.0f}s")
@@ -135,6 +165,8 @@ def with_backup(primary, backup, after: float):
             for f in fin:
                 if f.exception() is None:
                     return f.result(), futures[f]
+                if futures[f] == "backup":
+                    rest_backup(f.exception())
                 error = f.exception()
         raise error  # type: ignore[misc]
     finally:
@@ -264,6 +296,8 @@ class Completion:
         return self.cached_tokens / t if t else 0.0
 
     def cost(self, provider: str, tier: Tier) -> float:
+        if self.model.startswith("backup:"):
+            return 0.0      # ElevenLabs credits, not dollars at Azure's rate
         pin, pout = PRICES[provider][tier]
         return (
             self.input_tokens / 1e6 * pin

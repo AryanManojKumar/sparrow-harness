@@ -248,36 +248,67 @@ def usage_in_stream(tail: bytes) -> dict | None:
     return found
 
 
-# ── backup route ───────────────────────────────────────────────────────────
-# Measured on the voiceowl build of 2026-12-10: Azure went silent on large agent
-# calls — three 120 s stalls in one turn, then four 500s, and the build failed
-# with the model "not answering", while a one-line call answered in 6 s. A retry
-# against the same upstream is a bet on the same outage. So a call that Azure
-# has not started answering within FIRST_BYTE_WAIT, or answers with 5xx/429, is
-# sent to the backup instead: VoiceOwl's hosted ElevenLabs adapter, which serves
-# the same model names. After a failover the backup is tried FIRST for
-# BACKUP_HOLD seconds, so a degraded Azure costs one wait, not one per call.
+# ── backup route: text-only calls ──────────────────────────────────────────
+# Measured on the voiceowl builds of 2026-12-10..13: Azure stalls hit the build
+# agent's heaviest calls — planning right after it looked at the references,
+# writing the whole page — and every one of them carried 6-10 pictures. The
+# backup, VoiceOwl's hosted ElevenLabs adapter, serves the same model names but
+# runs with images off, so a picture call sent there is built blind. Pictures
+# therefore never leave Azure: those calls get the agent's own longer wait
+# (studio.py) instead. Text-only calls — the agent's first steps, anything the
+# office sends without pictures — switch when Azure errors, refuses (429/403
+# are what an exhausted budget most likely looks like; there is no balance
+# endpoint), or has not started answering within FIRST_BYTE_WAIT.
 #
-# The hosted adapter runs with images off: it replaces each image with a note
-# that the model cannot see it. The agent keeps working on code, honestly blind
-# to pictures. That is why this is a backup, not a second primary.
+# After Azure fails, text calls try the backup FIRST for BACKUP_HOLD seconds,
+# so an outage costs one wait, not one per call. The backup has its own limit
+# and rest period: on 2026-12-11 its origin went down behind Cloudflare and
+# every call to it hung instead of failing.
 
 BACKUP_BASE = os.environ.get("BACKUP_LLM_BASE_URL", "https://hawk.voiceowl.ai/mcp-elevenlabs/v1")
 FIRST_BYTE_WAIT = float(os.environ.get("GATEWAY_FIRST_BYTE_WAIT", "60"))
+BACKUP_FIRST_BYTE_WAIT = float(os.environ.get("GATEWAY_BACKUP_FIRST_BYTE_WAIT", "90"))
 BACKUP_HOLD = float(os.environ.get("GATEWAY_BACKUP_HOLD", "300"))
-_backup_until = 0.0
+BACKUP_REST = float(os.environ.get("GATEWAY_BACKUP_REST", "300"))
+SWITCH_STATUSES = {401, 402, 403, 429}
+_IMAGE_PARTS = ("image_url", "input_image", "image")
+_state = {"azure_bad_until": 0.0, "backup_bad_until": 0.0}
 
 
 def backup_upstream(model: str) -> Upstream | None:
-    # Opt-in until the hosted adapter is redeployed: its token counts are its
-    # own estimate (base64 counted as text) and it hangs rather than refuses
-    # when its origin is down. Measured 2026-12-10/11.
-    if (os.environ.get("BACKUP_LLM") or "off").lower() != "on":
+    if (os.environ.get("BACKUP_LLM") or "on").lower() == "off":
         return None
     key = os.environ.get("ELEVENLABS_API_KEY") or os.environ.get("elevenlabs")
     if not key:
         return None
     return Upstream(BACKUP_BASE.rstrip("/"), {"authorization": f"Bearer {key}"}, model)
+
+
+def has_pictures(payload: dict) -> bool:
+    for m in payload.get("messages") or []:
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in _IMAGE_PARTS
+                                       for p in c):
+            return True
+    return False
+
+
+def plan_routes(payload: dict, backup_available: bool, now: float | None = None
+                ) -> list[tuple[str, float | None]]:
+    """Which routes to try, in order, each with its first-byte limit."""
+    now = time.time() if now is None else now
+    if (not backup_available or has_pictures(payload)
+            or now < _state["backup_bad_until"]):
+        return [("azure", None)]
+    routes = [("azure", FIRST_BYTE_WAIT), ("backup", BACKUP_FIRST_BYTE_WAIT)]
+    if now < _state["azure_bad_until"]:
+        routes = [("backup", BACKUP_FIRST_BYTE_WAIT), ("azure", None)]
+    return routes
+
+
+def switches(status: int) -> bool:
+    """An answer another route might do better on — not a bad request."""
+    return status >= 500 or status in SWITCH_STATUSES
 
 
 def _log(msg: str) -> None:
@@ -308,13 +339,11 @@ async def open_with_failover(primary: Upstream, backup: Upstream | None, payload
     a Response carrying the last error when none does."""
     import asyncio
 
-    global _backup_until
-    routes = [(primary, "azure"), (backup, "backup")] if backup else [(primary, "azure")]
-    if backup and time.time() < _backup_until:
-        routes.reverse()
+    ups = {"azure": primary, "backup": backup}
+    routes = plan_routes(payload, backup is not None)
     last: Response | None = None
-    for i, (up, name) in enumerate(routes):
-        wait = FIRST_BYTE_WAIT if (name == "azure" and len(routes) > 1) else None
+    for i, (name, wait) in enumerate(routes):
+        up = ups[name]
         t0 = time.time()
         try:
             r, first, rest = await asyncio.wait_for(_open(up, payload), wait)
@@ -325,24 +354,26 @@ async def open_with_failover(primary: Upstream, backup: Upstream | None, payload
                                                   "type": "upstream_error"}}),
                             status_code=504, media_type="application/json")
         else:
-            if r.status_code < 400 or (r.status_code < 500 and r.status_code != 429):
-                if r.status_code < 400:
-                    _log(f"{name} first byte {time.time() - t0:.1f}s")
-                if r.status_code >= 400:   # a request error: no route will do better
-                    err = first + b"".join([c async for c in rest])
-                    await r.aclose()
-                    return Response(err, status_code=r.status_code,
-                                    media_type=r.headers.get("content-type", "application/json"))
+            if r.status_code < 400:
+                _log(f"{name} first byte {time.time() - t0:.1f}s")
                 return up, r, first, rest
             err = first + b"".join([c async for c in rest])
             await r.aclose()
-            why = f"HTTP {r.status_code}"
             last = Response(err, status_code=r.status_code,
                             media_type=r.headers.get("content-type", "application/json"))
-        if name == "azure" and backup:
-            _backup_until = time.time() + BACKUP_HOLD
+            if not switches(r.status_code):   # a bad request: no route will do better
+                return last
+            why = f"HTTP {r.status_code}"
+        # Remembered even when this call could not switch (it had pictures):
+        # the next text call then goes to the backup without waiting first.
+        if name == "azure" and backup is not None:
+            _state["azure_bad_until"] = time.time() + BACKUP_HOLD
+        elif name == "backup":
+            _state["backup_bad_until"] = time.time() + BACKUP_REST
         if i + 1 < len(routes):
-            _log(f"{name} failed ({why}) → trying {routes[i + 1][1]}")
+            _log(f"{name} failed ({why}) → trying {routes[i + 1][0]}")
+        elif len(routes) > 1:
+            _log(f"{name} failed ({why}); no route left")
     assert last is not None
     return last
 
