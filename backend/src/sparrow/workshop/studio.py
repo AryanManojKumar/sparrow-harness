@@ -56,10 +56,16 @@ PATCH = """\
             input: [text, image]
             contextWindow: 400000
             maxTokens: 64000
-        # Normal calls finish inside 40 s. At the 300 s default a stalled
-        # upstream stream cost the first agent build ten idle minutes (two
-        # timeouts, then a retry that answered at once).
-        streamIdleTimeoutMs: 120000
+        # Most calls start answering inside 35 s (164 calls, 2026-12-10..13:
+        # median 8 s, p95 33 s). But Azure's heaviest calls — planning after
+        # the agent looks at the references, writing the whole page — started
+        # answering at 122-126 s, just past the old 120 s limit: the agent threw
+        # away an answer seconds from arriving and sent the same heavy call
+        # again, five times in a row on one build (10.5 minutes lost). Those
+        # calls carry pictures, so they cannot go to the text-only backup;
+        # waiting is the fix. 240 s still ends a truly dead stream; the first
+        # agent build lost ten minutes to the 300 s default on one of those.
+        streamIdleTimeoutMs: 240000
 
 # The workspace has no .git (checkpoints live outside it), so the project root
 # is marked by package.json: AGENTS.md at the workspace root is always found.
