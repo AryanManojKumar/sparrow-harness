@@ -1,0 +1,20 @@
+# OFFICE server. The Next.js console: Auth0 sign-in, and the server-side proxy to
+# the office API. Loopback only — the internet reaches it through the tunnel.
+[Unit]
+Description=Sparrow console
+After=network-online.target sparrow-office.service
+Wants=network-online.target
+
+[Service]
+User=sparrow
+Group=sparrow
+WorkingDirectory=/srv/sparrow/frontend
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/npx --yes pnpm@11.22.0 start -H 127.0.0.1 -p 3000
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

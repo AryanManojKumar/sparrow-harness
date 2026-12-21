@@ -330,7 +330,7 @@ def test_verify_stops_when_the_agent_declines_the_same_findings(project):
     with pytest.raises(Halt) as h:
         list(agent_build.step_verify(project))
     assert len(FakeWorkshop.turns) == 1
-    assert "judged them fine" in h.value.request.question
+    assert "judged these fine" in h.value.request.question
 
 
 def test_verify_caps_its_fix_rounds(project):
@@ -341,7 +341,7 @@ def test_verify_caps_its_fix_rounds(project):
     with pytest.raises(Halt) as h:
         list(agent_build.step_verify(project))
     assert len(FakeWorkshop.turns) == agent_build.FIX_ROUNDS
-    assert "1 check(s) still flag" in h.value.request.question
+    assert "Some links on the page" in h.value.request.question, "in the owner's words"
     assert json.loads((project.dir / "verify-findings.json").read_text())["unfixed"][0]["kind"] == "link"
 
 
@@ -458,6 +458,16 @@ def test_a_strip_of_a_card_crop_is_a_crop_finding_and_a_whole_image_is_not():
     found = guard.check_crops(images, originals)
     assert [(f.kind, f.where) for f in found] == [("crop", "owner-4.png")]
     assert "shows 19%" in found[0].detail and "1600:1000" in found[0].detail
+
+
+def test_a_full_bleed_backdrop_is_meant_to_be_cropped():
+    """The bakery's hero: a 3:2 photo covering a 1440x560 band. Flagged, the
+    fixer letterboxed it."""
+    found = guard.check_crops(
+        [{"src": "/p/assets/hero-2.png", "natural": [1536, 1024], "box": [1440, 560],
+          "visible": 0.58}],
+        {"hero-2.png": (1536, 1024)})
+    assert found == []
 
 
 def test_headline_scale_is_held_to_the_main_reference():
@@ -607,3 +617,13 @@ def test_a_turn_that_built_nothing_is_continued_not_failed():
     assert _follow_up({"kind": "done", "checkpoint": None, "reverted": True}) is None
     assert _follow_up({"kind": "error", "stopped": True, "text": "stopped on request"}) is None
     assert _follow_up({"kind": "error", "text": "KeyError: 'x'"}) is None
+
+
+def test_the_owner_reads_checks_in_plain_words():
+    brand = {"kind": "brand", "where": "page",
+             "detail": "the page's #0c2454 (on 0.3% of it) is ΔE 14.6 from www.flourbakery.com's "
+                       "#1b1e39 — the same colour to a visitor."}
+    line = guard.plain(brand)
+    assert "flourbakery.com" in line and "ΔE" not in line and "#" not in line
+    assert guard.plain({"kind": "link", "where": "page", "detail": "x"}).startswith("Some links")
+    assert "hero" in guard.plain({"kind": "new-kind", "where": "hero", "detail": "x"})

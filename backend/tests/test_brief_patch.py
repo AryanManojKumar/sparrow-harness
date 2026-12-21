@@ -37,14 +37,14 @@ def _name(tmp_path) -> str:
 
 
 def test_the_name_is_settled_and_recorded(client, tmp_path):
-    r = client.patch("/projects/p1/brief", json={"product_name": "voiceowl.ai"})
+    r = client.patch("/v1/projects/p1/brief", json={"product_name": "voiceowl.ai"})
     assert r.status_code == 200
     assert r.json()["product_name"] == "voiceowl.ai"
     assert _name(tmp_path) == "voiceowl.ai"
 
 
 def test_the_correction_leaves_a_decision_behind(client, tmp_path):
-    client.patch("/projects/p1/brief", json={"product_name": "voiceowl.ai"})
+    client.patch("/v1/projects/p1/brief", json={"product_name": "voiceowl.ai"})
     bb = Blackboard.model_validate_json(
         (tmp_path / "projects/p1/blackboard.json").read_text())
     # §3: a state transition nobody recorded is a run nobody can replay.
@@ -53,7 +53,7 @@ def test_the_correction_leaves_a_decision_behind(client, tmp_path):
 
 def test_a_blank_name_is_refused_not_stored(client, tmp_path):
     before = _name(tmp_path)
-    r = client.patch("/projects/p1/brief", json={"product_name": "   "})
+    r = client.patch("/v1/projects/p1/brief", json={"product_name": "   "})
     # Defaulting a blank would put the project straight back into the "not
     # given" branch that produced Off-Hook in the first place.
     assert r.status_code == 400
@@ -61,16 +61,16 @@ def test_a_blank_name_is_refused_not_stored(client, tmp_path):
 
 
 def test_whitespace_is_normalised(client, tmp_path):
-    client.patch("/projects/p1/brief", json={"product_name": "  voice   owl.ai "})
+    client.patch("/v1/projects/p1/brief", json={"product_name": "  voice   owl.ai "})
     assert _name(tmp_path) == "voice owl.ai"
 
 
 def test_an_unknown_project_is_404(client):
-    assert client.patch("/projects/nope/brief",
+    assert client.patch("/v1/projects/nope/brief",
                         json={"product_name": "x"}).status_code == 404
 
 
 def test_the_response_says_the_imagery_is_now_stale(client):
     # A corrected name with stale imagery is still two companies on one page.
-    r = client.patch("/projects/p1/brief", json={"product_name": "voiceowl.ai"})
+    r = client.patch("/v1/projects/p1/brief", json={"product_name": "voiceowl.ai"})
     assert "rebuild" in r.json()["next"]

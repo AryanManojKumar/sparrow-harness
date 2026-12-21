@@ -11,7 +11,7 @@ rather than trusting this page.
 >
 > | | Now |
 > |---|---|
-> | Base URL | `https://voiceowl-non-prod-ai-apim-gateway-southindia.azure-api.net/southindia/openai/v1` |
+> | Base URL | `https://<your-apim-gateway>.azure-api.net/<region>/openai/v1 (set AZURE_APIM_BASE_URL)` |
 > | Auth header | `Ocp-Apim-Subscription-Key` (`api-key` gets a 401 here). `azure_headers()` sends both names, so either gateway works. |
 > | Models served | `gpt-5.4`, `gpt-5.4-mini`, `gpt-6.1-terra`, `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-luna` |
 > | Harness tiers | TOP → `gpt-6.1-sol`; MID and CHEAP → `gpt-6.1-terra` |

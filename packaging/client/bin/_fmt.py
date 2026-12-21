@@ -24,6 +24,19 @@ def pp() -> None:
     print(json.dumps(_load(), indent=2))
 
 
+def run_events() -> None:
+    """The started run's events URL, from POST …/runs. An error is a problem
+    document with no `links`: say why on stderr and fail, so the caller does
+    not go on to stream nothing."""
+    d = _load()
+    links = d.get("links") if isinstance(d, dict) else None
+    if not links:
+        detail = d.get("detail", d) if isinstance(d, dict) else d
+        sys.stderr.write(f"could not start the run: {detail}\n")
+        raise SystemExit(1)
+    print(links["events"])
+
+
 def advance() -> None:
     """One readable line per server-sent event."""
     for line in sys.stdin:
@@ -86,7 +99,8 @@ def status() -> None:
 
 
 def projects() -> None:
-    for p in _load():
+    d = _load()
+    for p in (d.get("items", []) if isinstance(d, dict) else d):
         print("  {:<34} {:<16} ${}".format(
             p.get("project_id", "?"), p.get("stage", "?"), p.get("spent", 0)))
 
@@ -96,7 +110,7 @@ def interview_body() -> None:
 
 
 def create_body() -> None:
-    """brief file + project id + urls -> the POST /projects payload."""
+    """brief file + project id + urls -> the POST /v1/projects payload."""
     pid, path, *urls = sys.argv[2:]
     d = json.load(open(path))
     b = d.get("brief", d)

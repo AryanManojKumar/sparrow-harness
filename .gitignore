@@ -12,6 +12,13 @@ next-env.d.ts
 # per-project agent workdirs (never committed)
 projects/
 workshop-data/
+# …but not the console's preview route, which is a folder of the same name:
+# without this line `frontend/src/app/projects/[pid]/preview/` never reached git.
+!frontend/src/app/projects/
+
+# the office's own logs (telemetry): request paths, model calls, and with
+# SPARROW_LOG_PROMPTS set, prompts. Never committed.
+/logs/
 
 # env
 .env

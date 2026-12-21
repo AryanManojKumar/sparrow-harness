@@ -594,10 +594,13 @@ def followup_message(run: Run, assets: dict[str, str],
     items: list[str] = []
     done: list[str] = []
 
+    failed = steps.pending_assets(run)
     for aid, choice in assets.items():
         o, a = asked[aid], plan.get(aid, {})
-        if choice == o.get("used") or choice == "skip":
-            continue                      # what the first version already does
+        # What the first version already does — unless that was a generation
+        # that failed: "generate" again is then a real request, not a no-op.
+        if choice == "skip" or (choice == o.get("used") and aid not in failed):
+            continue
         where = f"the {o.get('section_id')} section"
         if choice in ("upload", "as_is"):
             name = a.get("upload")
@@ -615,6 +618,11 @@ def followup_message(run: Run, assets: dict[str, str],
                              f"{o.get('brief', '')}. It replaces whatever image or "
                              "placeholder sits in that slot now (or goes into it, if the "
                              "slot was left empty).")
+        elif choice == "generate" and aid in failed:
+            items.append(f"- {where}: a flat placeholder stands where an image could not be "
+                         f"made. Make it now with generate_asset "
+                         f"({'video' if steps._kind(a) == 'video' else 'image'}) and put it "
+                         f"in place of the placeholder: {o.get('brief', '')}")
         elif choice == "generate":
             items.append(f"- {where}: there is no image here yet. Make one with "
                          f"generate_asset ({'video' if steps._kind(a) == 'video' else 'image'}) "
@@ -643,6 +651,14 @@ def mark_followups(run: Run, answered: list[str]) -> None:
             if (o.get("asset_id") or o.get("ask_id")) not in set(answered)]
     (run.dir / steps.FOLLOWUPS).write_text(json.dumps(
         {"options": left, "answered": True}, indent=2))
+    # Answered stand-ins are the agent's to replace now, not the pipeline's.
+    pending = steps.pending_assets(run)
+    if pending & set(answered):
+        rest = sorted(pending - set(answered))
+        if rest:
+            (run.dir / steps.PENDING_ASSETS).write_text(json.dumps(rest))
+        else:
+            (run.dir / steps.PENDING_ASSETS).unlink(missing_ok=True)
 
 
 # ── verify ──────────────────────────────────────────────────────────────────
@@ -807,17 +823,18 @@ def step_verify(run: Run) -> Iterator[Event]:
     waiting = [] if follow.get("answered") else follow.get("options", [])
     raise Halt(GateRequest(
         Stage.GATE_PREVIEW,
-        ("Your first version is ready. "
-         f"{len(waiting)} thing(s) on it only you can give us — your real images, "
-         "your logo, the facts we left out — are listed below. " if waiting else
-         "The site is built. ")
-        + (f"{len(left)} check(s) still flag something"
-           + (" (the agent looked and judged them fine)" if declined else "") + ": "
-           + "; ".join(f"{f['kind']} — {f['detail'][:120]}" for f in left[:4]) + ". "
-           if left else "Every automatic check passed. ")
-        + (f"Check these words on the page — if any is a name, number or fact you did "
-           f"not give us, remove it in the studio: {', '.join(words[:20])}. " if words else "")
-        + "Ship it, or keep editing in the studio?",
+        # Plain words, one line each: the owner reads this, not the fixer.
+        # The checks' own detail is in verify-findings.json and the build log.
+        ("Your first version is ready."
+         + (f" {len(waiting)} thing(s) only you can give us — your photos, your logo, "
+            "facts we left out — are waiting in the studio." if waiting else ""))
+        + ("\n\nWorth a look:\n"
+           + "\n".join(f"• {line}" for line in dict.fromkeys(guard.plain(f) for f in left[:4]))
+           + (" (The agent looked and judged these fine.)" if declined else "")
+           if left else "\n\nEvery automatic check passed.")
+        + (f"\n• A few words might be names or facts we made up (for example "
+           f"{', '.join(words[:4])}) — check them in the preview." if words else "")
+        + "\n\nPublish it, or keep editing in the studio?",
         options=[{"choice": "approve", "label": "Looks good — publish"},
                  {"choice": "revise", "label": "Send it back with a note",
                   "needs_note": True}],

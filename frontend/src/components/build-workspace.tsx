@@ -36,6 +36,19 @@ import { WorkspaceTabs, type TabStatus } from "@/components/workspace-tabs";
 
 type StoredPayload = { prompt: string; urls: string[] };
 
+// The new-project draft the home screen leaves behind. Storage can throw
+// (blocked site data); then there is no draft, and the id is resumed.
+function readDraft(id: string): string | null {
+  try {
+    return sessionStorage.getItem(`sparrow:${id}`);
+  } catch {
+    return null;
+  }
+}
+function hasDraft(id: string | null): boolean {
+  return typeof window !== "undefined" && Boolean(id) && readDraft(id ?? "") !== null;
+}
+
 /**
  * Wraps a state setter for data that arrives in the background (a plan, an
  * asset list, the site's pages). As urgent updates each re-rendered the whole
@@ -58,8 +71,11 @@ export function BuildWorkspace() {
   const params = useSearchParams();
   const id = params.get("id");
   // Set by a card on the home screen: the project already exists, so the
-  // interview and creation steps must be skipped entirely.
-  const isResume = params.get("resume") === "1";
+  // interview and creation steps must be skipped entirely. A bare link
+  // (a new tab, a bookmark, a shared URL) has no draft in sessionStorage
+  // either, and is a resume too — it used to say "details expired" over a
+  // project that was right there on the server.
+  const isResume = params.get("resume") === "1" || !hasDraft(params.get("id"));
   // The card already knows whether an export exists; trusting it avoids a
   // "Building preview…" placeholder over a site that is already built.
   const resumeHasPreview = params.get("preview") === "1";
@@ -250,24 +266,30 @@ export function BuildWorkspace() {
       setErrorMessage("No project to run — start from the home screen.");
       return;
     }
-    const raw = sessionStorage.getItem(`sparrow:${id}`);
-    if (!raw && !isResume) {
-      setPhase("error");
-      setErrorMessage("This project's details expired — start again from the home screen.");
-      return;
-    }
+    const raw = readDraft(id);
     const payload = raw ? (JSON.parse(raw) as StoredPayload) : null;
     if (payload) setStored(payload);
 
     if (startedRef.current) return;
     startedRef.current = true;
+    const pid = id; // narrowed for the functions below
 
     // Resuming an existing project: read where it actually got to and either
     // show the gate it is blocked on or push it along. Nothing is created.
-    if (isResume) {
+    // A draft can outlive its project's creation (a reload of the tab that
+    // started it): then the project is read, not interviewed again — that
+    // re-paid for the brief and opened the preview gate with no preview.
+    if (isResume || payload) {
       (async () => {
         try {
-          const detail = await getProject(id);
+          const detail = await getProject(id).catch((e: unknown) => {
+            if (!isResume && /\b404\b|not found/i.test(String(e))) return null;
+            throw e;
+          });
+          if (!detail) {
+            if (payload) await startNew(payload);
+            return;
+          }
           // A transition: this one update mounts most of the workspace (the
           // studio, the preview, the plan), and as a plain update React did
           // it in a single 240 ms block on a mid-range phone. As a transition
@@ -281,7 +303,7 @@ export function BuildWorkspace() {
               (detail.blackboard?.sections ?? []).slice().sort((a, b) => a.order - b.order)
             );
             setMadeAssets(detail.blackboard?.assets ?? []);
-            if (resumeHasPreview) setPreviewReady(true);
+            if (resumeHasPreview || detail.has_preview) setPreviewReady(true);
             setStoppedStage(detail.stage ?? null);
             setInStudio(Boolean(detail.in_studio));
             if (!payload) {
@@ -319,23 +341,26 @@ export function BuildWorkspace() {
           startTransition(() => setPhase("paused"));
         } catch (e) {
           setPhase("error");
-          setErrorMessage(e instanceof Error ? e.message : String(e));
+          const msg = e instanceof Error ? e.message : String(e);
+          setErrorMessage(
+            /\b404\b|not found/i.test(msg)
+              ? "This project doesn't exist, or isn't yours — start from the home screen."
+              : msg
+          );
         }
       })();
       return;
     }
 
-    // Unreachable — the guard above returns when there is no payload and this
-    // is not a resume — but it is what proves `payload` non-null from here on.
-    if (!payload) return;
-
-    (async () => {
+    // A new project: the brief from the draft, then the project, then its
+    // first leg. Only reached when the project does not exist yet.
+    async function startNew(payload: StoredPayload) {
       try {
         setPhase("interview");
         const iv = await interview(payload.prompt);
         setPhase("create");
         await createProject({
-          project_id: id,
+          project_id: pid,
           brief: iv.brief,
           constraints: iv.constraints,
           urls: payload.urls,
@@ -352,10 +377,10 @@ export function BuildWorkspace() {
           return;
         }
         try {
-          const g = await getGate(id);
+          const g = await getGate(pid);
           if (g.awaiting) {
             setGate(g);
-            if (g.gate === "gate:design") setDirections(await getDirections(id));
+            if (g.gate === "gate:design") setDirections(await getDirections(pid));
             setPhase("gate");
             return;
           }
@@ -365,8 +390,8 @@ export function BuildWorkspace() {
           return;
         }
       }
-      await runLeg(id);
-    })();
+      await runLeg(pid);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
@@ -507,6 +532,14 @@ export function BuildWorkspace() {
         }}
         onOpenPage={openPage}
         onShowBuildLog={() => setShowBuildLog(true)}
+        // The tab bar's spend stayed at the build's figure after studio
+        // changes; the office's total includes every agent call.
+        onTurnEnded={() => {
+          if (id)
+            getProject(id)
+              .then((d) => startTransition(() => setSpent(d.spent ?? 0)))
+              .catch(() => {});
+        }}
       />
     ) : (
       <>

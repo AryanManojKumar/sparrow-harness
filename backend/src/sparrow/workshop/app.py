@@ -48,6 +48,12 @@ class TurnBody(BaseModel):
 def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI:
     cfg = cfg or WorkshopConfig.load()
     cfg.root.mkdir(parents=True, exist_ok=True)
+    if cfg.require_isolation:
+        # Before the first request: a workshop whose jails can reach the cloud
+        # metadata service or the office's private ports must not run at all.
+        from sparrow.workshop import isolation
+        for f in isolation.enforce(cfg):
+            print(f"workshop isolation: {f.line()}", flush=True)
     if studio is None:
         from sparrow.workshop.studio import Studio
         studio = Studio(cfg)

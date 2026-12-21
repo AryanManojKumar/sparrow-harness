@@ -13,11 +13,45 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from sparrow.blackboard.schema import Blackboard, Section
 from sparrow.fixtures.ledgerline import BRIEF, CONSTRAINTS, DESIGN_SYSTEM
 from sparrow.orchestrator import Run
 
 SECTIONS_DIR = "src/components/sections"
+
+
+@pytest.fixture(autouse=True)
+def _logs_in_tmp(tmp_path, monkeypatch):
+    """Every request a test makes is logged under `projects/<id>/logs/` and
+    `logs/` — at the REPO root unless redirected, which left a `projects/`
+    full of test ids (`p1`, `nope`, `alices`) in the working copy after every
+    run. A test that wants the log somewhere in particular still sets it."""
+    from sparrow import telemetry
+    monkeypatch.setattr(telemetry, "ROOT", tmp_path)
+    monkeypatch.setattr(telemetry, "LOG_DIR", tmp_path / "logs")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_limits():
+    """Rate-limit counters are process memory, and the whole suite runs as one
+    local user from one address — without this, the suite would hit its own
+    read budget a few hundred requests in. Each test starts with none used."""
+    from sparrow import limits
+    limits.WINDOW.clear()
+    yield
+    limits.WINDOW.clear()
+
+
+@pytest.fixture(autouse=True)
+def _signed_in_locally(monkeypatch):
+    """Every test talks to the API as the local single operator unless it says
+    otherwise. The tests that are ABOUT sign-in (test_auth.py) delete this and
+    sign real tokens; everything else is about something else, and should not
+    have to forge a JWT to reach it."""
+    monkeypatch.setenv("SPARROW_AUTH", "off")
+    monkeypatch.delenv("SPARROW_LEGACY_OWNER", raising=False)
 
 
 def component_name(section_id: str) -> str:

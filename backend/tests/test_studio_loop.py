@@ -215,3 +215,127 @@ def test_a_look_only_turn_builds_and_shows_the_page_without_an_edit_first(shop, 
     assert routes_seen == [["/"]]
     assert done["checkpoint"] and done["changed"] == ["public/assets/hero-1.png"]
     assert (proj.workspace / "public/assets/hero-1.png").read_bytes() == b"the real image"
+
+
+# ── every turn in a new session, with a note of the earlier ones ───────────
+
+def _studio_that_records_sessions(tmp_path, monkeypatch, replies):
+    import threading
+    proj = _project(tmp_path)
+    opened: list[tuple[str, _Session]] = []
+
+    class Harness:
+        client = None
+
+        def start_session(self, name):
+            opened.append((name, _Session(proj, [replies.pop(0)])))
+            return opened[-1][1]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(studio, "build", lambda cfg, p: {"ok": True, "seconds": 0, "log": ""})
+    monkeypatch.setattr(look, "shoot", lambda export, base, routes: [])
+    st = object.__new__(studio.Studio)
+    st.cfg, st._live, st._locks = None, {}, {}
+    st._guard, st._cancelled = threading.Lock(), set()
+    st._launch = lambda p, token: studio._Live(Harness(), None, token)
+    return st, proj, opened
+
+
+def test_each_owner_turn_starts_a_new_session_with_a_short_note(tmp_path, monkeypatch):
+    """The homestay's turns resent the whole build with every call (90k-123k
+    tokens, no caching upstream). Turns now start clean, told what came before."""
+    st, proj, opened = _studio_that_records_sessions(tmp_path, monkeypatch, [
+        ({"src/app/pricing/page.tsx": "pricing"}, "Added a pricing page."),
+        ({"src/app/pricing/page.tsx": "pricing, bigger"}, "Made the prices larger."),
+    ])
+    first = list(st.turn(proj, "Add a pricing page", "tok"))
+    second = list(st.turn(proj, "make them bigger", "tok"))
+    assert first[-1]["kind"] == second[-1]["kind"] == "done"
+    assert len(opened) == 2 and opened[0][0] != opened[1][0], "a new session each turn"
+    assert all(name.startswith("turn-") for name, _ in opened)
+
+    told_first = opened[0][1].prompts[0]
+    assert told_first == "Add a pricing page", "nothing came before the first turn"
+    told = opened[1][1].prompts[0]
+    assert told.endswith("make them bigger")
+    assert '"Add a pricing page" → changed src/app/pricing/page.tsx' in told
+    assert 'You replied: "Added a pricing page."' in told
+    assert "Add a pricing page" in told.split("Site history")[1], "the checkpoints are listed"
+    assert len(told) < 2000, "a note, not a transcript"
+
+
+def test_the_checkpoint_title_is_the_request_not_the_note(tmp_path, monkeypatch):
+    st, proj, _ = _studio_that_records_sessions(tmp_path, monkeypatch, [
+        ({"a.txt": "1"}, "Done."), ({"b.txt": "2"}, "Done again."),
+    ])
+    list(st.turn(proj, "First change", "tok"))
+    list(st.turn(proj, "Second change", "tok"))
+    assert store.checkpoints(proj, limit=1)[0]["message"] == "Second change"
+
+
+def test_an_undo_between_turns_shows_in_the_note(tmp_path, monkeypatch):
+    """A reply that says "added a pricing page" may describe a page the owner
+    since removed; the checkpoint list says so."""
+    st, proj, opened = _studio_that_records_sessions(tmp_path, monkeypatch, [
+        ({"src/app/pricing/page.tsx": "pricing"}, "Added a pricing page."),
+        ({}, "Nothing to do."),
+    ])
+    list(st.turn(proj, "Add a pricing page", "tok"))
+    store.undo(proj)
+    list(st.turn(proj, "how does it look", "tok"))
+    assert "Undid: Add a pricing page" in opened[1][1].prompts[0]
+
+
+def test_a_fix_list_gets_no_history(tmp_path, monkeypatch):
+    st, proj, opened = _studio_that_records_sessions(tmp_path, monkeypatch, [
+        ({"a.txt": "1"}, "Done."), ({"b.txt": "2"}, "Fixed."),
+    ])
+    list(st.turn(proj, "First change", "tok"))
+    list(st.turn(proj, "Fix these findings", "tok", fresh=True))
+    name, session = opened[1]
+    assert name.startswith("task-") and session.prompts[0] == "Fix these findings"
+
+
+def test_a_broken_change_is_remembered_as_undone(tmp_path, monkeypatch):
+    st, proj, opened = _studio_that_records_sessions(tmp_path, monkeypatch, [
+        ({"a.txt": "broken"}, "Tried."), ({}, "Ok."),
+    ])
+    results = iter([False, False, False, True, True, True, True])
+    monkeypatch.setattr(studio, "build", lambda cfg, p: {"ok": next(results), "seconds": 0, "log": "x"})
+    # the repair prompts land in the same session; give it replies for them
+    list(st.turn(proj, "Try something", "tok"))
+    list(st.turn(proj, "again", "tok"))
+    assert "it broke the build and was undone" in opened[1][1].prompts[0]
+
+
+def test_a_damaged_notes_file_is_not_a_crash(tmp_path):
+    proj = _project(tmp_path)
+    proj.turns.write_text('not json\n[1]\n{"request": "Add FAQ", "changed": ["x"], "reply": ""}\n')
+    note = studio.history(proj)
+    assert '"Add FAQ" → changed x.' in note and "You replied" not in note
+
+
+def test_a_site_with_studio_history_but_no_notes_still_gets_a_note(tmp_path):
+    """Sites edited before the notes existed: the checkpoints say what happened."""
+    proj = _project(tmp_path)
+    (proj.workspace / "x.txt").write_text("1")
+    store.checkpoint(proj, "Add gentle scroll motion")
+    note = studio.history(proj)
+    assert "Add gentle scroll motion" in note and "(no notes kept yet)" in note
+    assert "Imported the generated site" not in note
+
+
+def test_a_new_import_starts_with_a_clean_slate(tmp_path):
+    """A resumed build must not be told about turns on the workspace it replaced."""
+    proj = _project(tmp_path)
+    (proj.workspace / "x.txt").write_text("1")
+    store.checkpoint(proj, "Old change")
+    studio.remember(proj, "Old change", {"kind": "done", "reply": "ok", "changed": ["x.txt"]})
+    ws = tmp_path / "again"
+    (ws / "src/app").mkdir(parents=True)
+    (ws / "src/app/page.tsx").write_text("home v2\n")
+    store.import_workspace(proj, store.pack(ws))
+    assert studio.history(proj) == ""
+    assert (proj.dir / "turns.prev.jsonl").is_file(), "kept beside it for debugging"

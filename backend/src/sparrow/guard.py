@@ -132,6 +132,11 @@ def check_links(broken: list[dict]) -> list[Finding]:
 # each file — the reader saw each image's title and none of the product.
 # Emergent, same files, showed 67-71%.
 MIN_SHOWN = 0.6
+# A picture this wide at the 1440px look is a full-bleed backdrop (a hero
+# band): cropping it to the band is the design, not a loss. Flagged, the
+# fixer "let it show whole" on the bakery's hero and left grey bars either
+# side of it — a working image made worse by its own check.
+FULL_BLEED = 1100
 
 
 def _original(name: str) -> str:
@@ -156,6 +161,8 @@ def check_crops(images: list[dict], originals: dict[str, tuple[int, int]]) -> li
         (ow, oh), (nw, nh) = originals[orig], im.get("natural") or (0, 0)
         if not (ow and oh and nw and nh):
             continue
+        if (im.get("box") or (0, 0))[0] >= FULL_BLEED:
+            continue
         ro, rv = ow / oh, nw / nh
         shown = im["visible"] * min(ro, rv) / max(ro, rv)
         if shown < worst.get(orig, (1.0, {}))[0]:
@@ -168,7 +175,9 @@ def check_crops(images: list[dict], originals: dict[str, tuple[int, int]]) -> li
                                f"shows {round(shown * 100)}% of the image in a "
                                f"{im['box'][0]}x{im['box'][1]} box — the reader cannot see "
                                f"what it is. Use `{orig}` itself (not a `--` crop) in a box "
-                               f"close to its own {w}:{h} shape, or let it show whole."))
+                               f"close to its own {w}:{h} shape, or let it show whole — "
+                               f"by reshaping the box, never with empty bars around the "
+                               f"picture."))
     return out
 
 
@@ -260,6 +269,31 @@ def check_type(headings: list[dict], reference: tuple[str, float] | None) -> lis
                     f"sets its largest at {round(ref)}px. Bring the headline scale up to "
                     f"at least {round(ref * TYPE_SHARE)}px for the biggest heading and "
                     f"scale the others with it, keeping the hierarchy.")]
+
+
+# What each check means to a business owner. The detail strings are written
+# for the fixing agent ("ΔE 14.6 from #1b1e39"); shown to the owner as they
+# were, the first-version message read as a lint report.
+_PLAIN = {
+    "link": "Some links on the page don't go anywhere yet.",
+    "missing-asset": "An image the page asks for is missing.",
+    "unused-asset": "Some images we made aren't on the page yet.",
+    "crop": "An image is cut down so far it's hard to see what it shows.",
+    "covered": "Some text sits underneath a picture.",
+    "motion": "An animation doesn't play the way it should.",
+    "arrival": "Some sections appear before you scroll to them.",
+    "type": "The headlines are smaller than on your reference site.",
+}
+
+
+def plain(f: dict) -> str:
+    """One finding as a sentence an owner can act on."""
+    if f.get("kind") == "brand":
+        m = re.search(r"from (?:www\.)?([\w.-]+?)'s", f.get("detail", ""))
+        who = m.group(1) if m else "a reference site"
+        return (f"One of your colours is almost the same as {who}'s brand colour — "
+                "worth changing so you don't look like them.")
+    return _PLAIN.get(f.get("kind", ""), f"Something to look at: {f.get('where', 'the page')}.")
 
 
 def fix_prompt(findings: list[Finding]) -> str:

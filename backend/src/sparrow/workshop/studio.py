@@ -1,8 +1,9 @@
 """Agent sessions and builds, both jailed.
 
 One DeepSeek Harness runtime per project, started on the first turn and kept
-warm until it idles out. Its session is persisted in the project's dsh-home and
-resumed across restarts, so the agent remembers what it changed an hour ago.
+warm until it idles out. Each request gets a new session that starts with a
+short note of what happened before (see `history`), not the conversation
+itself: resuming one session carried the whole build into every later call.
 
 A turn streams small events — which tool ran on which file — and ends with the
 agent's own summary, the files that changed, and a checkpoint id. Translating
@@ -36,7 +37,6 @@ from sparrow.workshop.jail import JailMounts, jail_argv, launcher_script
 # gateway maps "studio" to whichever model the office is configured to use.
 ROUTE = "office"
 MODEL = "studio"
-SESSION = "studio"
 TOKEN_ENV = "STUDIO_LLM_TOKEN"
 BUILD_TIMEOUT = 300
 
@@ -167,6 +167,76 @@ polished. If everything is right, change nothing and reply exactly: LOOKS RIGHT
 """
 
 
+# ── what happened before ────────────────────────────────────────────────────
+
+HISTORY = """\
+Each request in this studio starts a new conversation. What happened before, \
+oldest first, so "it", "again" and "that section" mean what the owner means. \
+The files are the truth — read what you change before changing it.
+
+{turns}{checkpoints}
+The owner's request:
+"""
+TURNS_KEPT = 6
+
+
+def remember(proj: store.Project, message: str, end: dict) -> None:
+    """One line per finished turn, outside the workspace (the agent cannot edit it)."""
+    if end.get("kind") != "done":
+        return
+    row = {"at": int(time.time()), "request": message.strip()[:300],
+           "reply": str(end.get("reply") or "").strip()[:400],
+           "changed": list(end.get("changed") or [])[:12],
+           "reverted": bool(end.get("reverted"))}
+    with proj.turns.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+def _recent(proj: store.Project) -> list[dict]:
+    try:
+        lines = proj.turns.read_text(encoding="utf-8").splitlines()[-TURNS_KEPT:]
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def history(proj: store.Project) -> str:
+    """The note an owner's turn starts with; "" before the first turn.
+
+    The checkpoint list is there because the owner can undo outside any turn:
+    a reply that says "added a pricing page" may describe a page since removed.
+    """
+    rows = _recent(proj)
+    try:
+        cps = store.since_import(proj)
+    except Exception:
+        cps = []
+    if not rows and not cps:
+        return ""              # the build's own first turn: nothing came before
+    lines = []
+    for r in rows:
+        first = r.get("request", "").splitlines()[0] if r.get("request") else ""
+        if r.get("reverted"):
+            what = "it broke the build and was undone"
+        elif r.get("changed"):
+            what = "changed " + ", ".join(r["changed"])
+        else:
+            what = "nothing changed"
+        reply = " ".join(str(r.get("reply", "")).split())
+        lines.append(f'- "{first[:200]}" → {what}.' + (f' You replied: "{reply}"' if reply else ""))
+    tail = ("\n\nSite history, newest last: " + " · ".join(c[:100] for c in cps) + "\n"
+            if cps else "\n")
+    return HISTORY.format(turns="\n".join(lines) or "(no notes kept yet)", checkpoints=tail)
+
+
 class Busy(RuntimeError):
     pass
 
@@ -182,7 +252,7 @@ class ModelUnavailable(RuntimeError):
 @dataclass
 class _Live:
     harness: object
-    session: object
+    session: object     # this turn's; set by `turn`, None between turns
     token: str
     last_used: float = field(default_factory=time.time)
 
@@ -348,11 +418,7 @@ class Studio:
             provider=ROUTE, model=MODEL, patches=(str(self.patch),),
             env={TOKEN_ENV: token}, initialize_timeout_seconds=120)
         self._spawner.submit(h.start).result()
-        try:
-            s = h.resume_session(SESSION)
-        except Exception:
-            s = h.start_session(SESSION)
-        return _Live(h, s, token)
+        return _Live(h, None, token)
 
     @staticmethod
     def _alive(live: _Live) -> bool:
@@ -441,7 +507,7 @@ class Studio:
         return result
 
     def _loop(self, live: _Live, proj: store.Project, message: str, emit,
-              look_after: bool = True, look_only: bool = False) -> dict:
+              look_after: bool = True, look_only: bool = False, context: str = "") -> dict:
         """edit → build (→ repair) → look (→ polish → build) → one checkpoint.
 
         Whatever the user is shown has built. A change that never builds is
@@ -451,10 +517,13 @@ class Studio:
         `look_only` skips the edit: the files changed outside the agent (real
         images over the placeholders it built with), so the site is built and
         the agent looks, with `message` saying what changed.
+
+        `context` goes before the message the agent reads (what happened in
+        earlier turns), never into the checkpoint's title.
         """
         t0 = time.time()
         base = store.head(proj)
-        reply = "" if look_only else self._run(live, proj, message, emit)
+        reply = "" if look_only else self._run(live, proj, context + message, emit)
         if not look_only and not store.files_since(proj, base):
             return {"kind": "done", "reply": reply, "changed": [], "checkpoint": None,
                     "reverted": False, "seconds": round(time.time() - t0, 1)}
@@ -490,7 +559,7 @@ class Studio:
             blocks: list[dict] = [{"type": "text", "text": LOOK.format(
                 pages=", ".join(sorted({s["route"] for s in shots})))}]
             if look_only:
-                blocks.insert(0, {"type": "text", "text": message})
+                blocks.insert(0, {"type": "text", "text": context + message})
             for s in shots:
                 blocks.append({"type": "text", "text": f"{s['route']} — part {s['part']} of {s['of']}"})
                 blocks.append({"type": "image", "data": s["data"], "mimeType": "image/jpeg"})
@@ -542,18 +611,20 @@ class Studio:
                 if live is None:
                     q.put({"kind": "status", "text": "starting"})
                     live = self._live[proj.pid] = self._launch(proj, token)
-                if fresh:
-                    # A self-contained task (a guardrail fix list) in its own
-                    # session: the agent reads AGENTS.md and the files it needs
-                    # instead of resending the whole build conversation with
-                    # every call — ~50k tokens a call on the first B2B run,
-                    # with no prompt caching upstream. The studio session the
-                    # owner talks to is untouched.
-                    live = replace(live, session=live.harness.start_session(
-                        f"task-{int(time.time() * 1000)}"))
-                end = self._loop(live, proj, message, q.put, look_after, look_only)
+                # Every turn in a new session. The agent reads AGENTS.md and
+                # the files it needs instead of resending earlier turns with
+                # every call: no prompt caching upstream, so a resumed session
+                # is paid for in full each call — the homestay's turns sent
+                # 90k-123k tokens a call, most of it the original build.
+                # A self-contained task (a guardrail fix list) gets no history;
+                # an owner's request gets the short note of earlier turns.
+                live = replace(live, session=live.harness.start_session(
+                    f"{'task' if fresh else 'turn'}-{int(time.time() * 1000)}"))
+                context = "" if fresh else history(proj)
+                end = self._loop(live, proj, message, q.put, look_after, look_only, context)
                 if proj.pid in self._cancelled:
                     raise Cancelled(proj.pid)
+                remember(proj, message, end)
                 q.put(end)
             except Exception as e:
                 if isinstance(e, Cancelled) or proj.pid in self._cancelled:
@@ -571,6 +642,8 @@ class Studio:
                     q.put({"kind": "error", "text": f"{type(e).__name__}: {e}"[:800]})
             finally:
                 self._cancelled.discard(proj.pid)
+                if (kept := self._live.get(proj.pid)) is not None:
+                    kept.last_used = time.time()   # the turn ran on a copy
                 lock.release()
                 q.put(None)
 

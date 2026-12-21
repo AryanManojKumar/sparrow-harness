@@ -1,7 +1,7 @@
 /**
  * Suggestion source for the prompt box's autocomplete rows.
  *
- * Backed by the real POST /suggest (Interviewer.suggest, Tier.CHEAP — see
+ * Backed by the real POST /v1/suggestions (Interviewer.suggest, Tier.CHEAP — see
  * backend/src/sparrow/agents/interviewer.py). That route never raises; it
  * returns an empty list on any failure so a broken completion can't
  * interrupt typing, which is why this wrapper doesn't need its own retry
@@ -11,10 +11,11 @@
  * a page shape, so each one carries `[bracketed]` blanks for the user to
  * fill in, and the response says which dimension of the brief it was
  * probing. The UI has to surface that: an unfilled blank sent through to
- * /interview would put the literal text "[what you sell]" into the brief.
+ * POST /v1/briefs would put the literal text "[what you sell]" into the brief.
  */
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+/** Through this origin, like every API call (see `API_URL` in api.ts). */
+const API_URL = "/api";
 
 export type Suggestion = {
   id: string;
@@ -45,7 +46,7 @@ export async function suggest(
   signal?: AbortSignal,
   limit = 5
 ): Promise<SuggestResponse> {
-  const res = await fetch(`${API_URL}/suggest`, {
+  const res = await fetch(`${API_URL}/v1/suggestions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ q: query, limit }),

@@ -1,0 +1,27 @@
+# WORKSHOP server. Runs model-written code (the agent, `next build`) in bwrap jails.
+# Holds no provider keys. Install: RUNNING.md §6.5.
+[Unit]
+Description=Sparrow workshop (jailed agent and builds)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sparrow
+Group=sparrow
+WorkingDirectory=/srv/sparrow/backend
+# GATEWAY_IP (the office server private address) for the firewall below.
+EnvironmentFile=/etc/sparrow/firewall.env
+# Refuse to start unless the metadata service and private network are
+# unreachable from inside a jail (sparrow/workshop/isolation.py).
+Environment=WORKSHOP_REQUIRE_ISOLATION=1
+# "+" = as root: the firewall exists before the workshop does, on every start.
+ExecStartPre=+/srv/sparrow/deploy/workshop-firewall.sh
+ExecStart=/home/sparrow/.local/bin/uv run --frozen --extra workshop uvicorn --factory sparrow.workshop.app:create_app --host 0.0.0.0 --port 8100
+Restart=on-failure
+RestartSec=5
+# Unprivileged bwrap needs user namespaces, which no_new_privs leaves intact.
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

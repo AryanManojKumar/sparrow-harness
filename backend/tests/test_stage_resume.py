@@ -124,8 +124,8 @@ def test_stop_cancels_a_studio_turn_with_no_run_streaming(paths, monkeypatch):
             return True
 
     monkeypatch.setattr(api, "Workshop", Shop)
-    r = TestClient(api.app).post("/projects/p1/stop")
-    assert r.status_code == 200 and r.json()["agent_stopped"] is True
+    r = TestClient(api.app).delete("/v1/projects/p1/runs/current")
+    assert r.status_code == 202 and r.json()["agent_stopped"] is True
     assert cancelled == ["p1"]
 
 
@@ -137,7 +137,7 @@ def test_stop_with_nothing_running_says_so(paths, monkeypatch):
             return False
 
     monkeypatch.setattr(api, "Workshop", Shop)
-    assert TestClient(api.app).post("/projects/p1/stop").status_code == 409
+    assert TestClient(api.app).delete("/v1/projects/p1/runs/current").status_code == 409
 
 
 def test_the_preview_gate_raised_by_verify_survives_a_restart(paths):

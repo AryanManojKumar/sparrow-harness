@@ -45,6 +45,14 @@ class WorkshopConfig:
     # The gateway's MCP endpoint, where the agent's generate_asset tool lives.
     # Empty means "derive from llm_url" (same host, /mcp).
     mcp_url: str = ""
+    # Production: refuse to start unless every address in `forbidden` is
+    # unreachable from INSIDE a jail (`isolation.py`). Off by default, so a
+    # laptop with no firewall still runs; the server's unit file turns it on.
+    require_isolation: bool = False
+    # host:port pairs the agent must never reach. The instance metadata
+    # service is always included: on any cloud it describes the machine and,
+    # given an identity, hands out credentials for the cloud account.
+    forbidden: tuple[tuple[str, int], ...] = (("169.254.169.254", 80),)
 
     @property
     def assets_url(self) -> str:
@@ -74,4 +82,25 @@ class WorkshopConfig:
             llm_url=env.get("WORKSHOP_LLM_URL") or "http://127.0.0.1:8001/llm/v1",
             idle_seconds=int(env.get("WORKSHOP_IDLE_SECONDS") or 900),
             mcp_url=env.get("WORKSHOP_MCP_URL") or "",
+            require_isolation=(env.get("WORKSHOP_REQUIRE_ISOLATION") or "").strip().lower()
+            in {"1", "true", "on", "yes"},
+            forbidden=parse_forbidden(env.get("WORKSHOP_FORBIDDEN") or ""),
         )
+
+
+METADATA = ("169.254.169.254", 80)
+
+
+def parse_forbidden(spec: str) -> tuple[tuple[str, int], ...]:
+    """`WORKSHOP_FORBIDDEN=10.0.0.2:22,10.0.0.2:8000` — the office's other ports,
+    say — on top of the metadata service, which is always forbidden."""
+    out = [METADATA]
+    for item in (s.strip() for s in spec.split(",")):
+        if not item:
+            continue
+        host, sep, port = item.rpartition(":")
+        if not sep or not host or not port.isdigit():
+            raise RuntimeError(f"WORKSHOP_FORBIDDEN: {item!r} is not host:port")
+        if (host, int(port)) not in out:
+            out.append((host, int(port)))
+    return tuple(out)

@@ -3,25 +3,131 @@
     sparrow serve --port 8000 --reload      # docs at /docs
 
 Everything the frontend needs. A run takes minutes and stops twice for a human, so it is
-not request/response: start it, stream progress, answer gates.
+not request/response: start a run, stream its progress, answer gates.
 
 ## The shape
 
-    POST   /suggest                    autocomplete for the prompt box
-    POST   /interview                  one sentence -> a structured brief
-    POST   /projects                   create from a brief + reference urls
-    GET    /projects                   list (unreadable ones are reported, not fatal)
-    GET    /projects/{id}              blackboard, current stage, spend, recent log
-    POST   /projects/{id}/advance      run until the next gate — SSE stream
-    GET    /projects/{id}/gate         what is being asked, with options
-    POST   /projects/{id}/gate         answer it
-    POST   /projects/{id}/rebuild      re-make named sections or assets, then advance
-    GET    /projects/{id}/directions   the design proposals at gate 2
-    GET    /projects/{id}/assets       the per-image plan at the material gate
-    POST   /projects/{id}/assets/{aid} upload the user's own image or logo (multipart)
-    GET    /projects/{id}/preview/*    the built site, served statically
-    GET    /projects/{id}/shots/{name} captures
-    GET    /health
+Every route is a resource under `/v1`, and the HTTP method says what happens to it.
+
+    POST   /v1/suggestions                     autocomplete for the prompt box
+    POST   /v1/briefs                          one sentence -> a draft brief (stores nothing)
+    POST   /v1/projects                        create from a brief + reference urls -> 201
+    GET    /v1/projects?limit=&cursor=         list, newest first, a page at a time
+    GET    /v1/projects/{id}                   blackboard, current stage, spend, recent log
+    PATCH  /v1/projects/{id}                   share read-only with every signed-in user, or stop
+    PATCH  /v1/projects/{id}/brief             correct the brief after gate 1
+    POST   /v1/projects/{id}/runs              run until the next gate -> 202 + Location
+    GET    /v1/projects/{id}/runs/{rid}        one run (`current` = whatever is running)
+    GET    /v1/projects/{id}/runs/{rid}/events its events: replay, then live — SSE
+    DELETE /v1/projects/{id}/runs/{rid}        stop it, and any agent turn -> 202
+    GET    /v1/projects/{id}/gate              what is being asked, with options
+    POST   /v1/projects/{id}/gate/answers      answer it
+    POST   /v1/projects/{id}/rebuilds          reset named sections or assets for re-making
+    PUT    /v1/projects/{id}/preview           re-bind a drifted export to its path
+    GET    /v1/projects/{id}/directions        the design proposals at gate 2
+    GET    /v1/projects/{id}/assets            the per-image plan at the material gate
+    PUT    /v1/projects/{id}/assets/{aid}      the user's own image or logo (multipart)
+    POST   /v1/projects/{id}/images            another of the user's images -> 201
+    GET    /v1/projects/{id}/files/{path}      a produced asset, as soon as it exists
+    GET    /v1/projects/{id}/specimens/{name}  a rendered design direction
+    GET    /v1/projects/{id}/shots/{name}      captures
+    GET    /v1/projects/{id}/thumb             the card image
+    GET    /v1/projects/{id}/logs[/summary]    the project's log, and what it cost
+    POST   /v1/projects/{id}/studio/turns      edit the finished site — SSE stream
+    GET    /v1/projects/{id}/studio/checkpoints   the edit history
+    POST   /v1/projects/{id}/studio/restores   go back to a version (`previous` = undo) -> 201
+    GET    /v1/projects/{id}/studio/suggestions | pages
+    GET    /v1/projects/{id}/followups         what the fast flow held back to ask
+    POST   /v1/projects/{id}/followups         answer it — SSE stream
+    GET    /projects/{id}/preview/*            the built site, served statically (NOT /v1)
+    GET    /health                             the only route that needs no token
+
+**The preview is not versioned, on purpose.** Its path is compiled into every built site
+as Next's `basePath`, so moving it would break every export that already exists.
+
+## Errors
+
+Every error, from every route — including a route that does not exist — is an
+[RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem document, served as
+`application/problem+json`:
+
+```json
+{ "type": "about:blank", "title": "Conflict", "status": 409,
+  "detail": "this project is advancing — wait for a gate" }
+```
+
+**`detail` is always a string**, so a client reads the reason from one place. A request
+that does not match the schema (422) also carries the raw validation `errors` beside it.
+
+| status | means |
+|---|---|
+| 201 | created — `Location` says where (`POST /v1/projects`, images, studio restores) |
+| 202 | accepted, happening in the background (a run started, a stop asked for) |
+| 400 | the request is understood and refused — `detail` says why, in words to show |
+| 401 | no access token, or one that is expired, forged, or for another API — sign in again |
+| 403 | signed in, but not allowed: no `build:sites` for something that spends, or not the owner |
+| 404 | no such project, run, or route — **or a project you may not see** (same answer, on purpose) |
+| 409 | the project's state forbids it right now (a run in flight, a gate not open) |
+| 413 | an upload over 25 MB |
+| 422 | the body or query does not match the schema |
+| 429 | a limit was reached — `Retry-After` says how many seconds until it frees up (see *Limits*) |
+| 503 | the server cannot check tokens: Auth0 is not configured, or unreachable |
+
+## Limits
+
+The risk is money, not load: one builder starting $8–13 runs in a loop. Three layers,
+every refusal a `429` with `Retry-After` (and `RateLimit-Limit` / `-Remaining` / `-Reset`):
+
+| Layer | Per | Limit |
+|---|---|---|
+| raw requests, checked **before** the token | client IP | 600 / minute |
+| reads (GET) | signed-in user | 240 / minute |
+| writes (everything else not below) | signed-in user | 60 / minute |
+| runs, studio turns, follow-ups — paid agent work | signed-in user | 10 / hour, shared |
+| briefs and studio suggestions — one model call each | signed-in user | 30 / hour |
+| autocomplete suggestions | signed-in user | 240 / hour |
+| **runs in flight** | signed-in user | `SPARROW_MAX_PARALLEL_RUNS` (default 1). Attaching to your own run is free |
+| **LLM spend** | signed-in user | `SPARROW_DAILY_SPEND_USD` per rolling 24 h (default $15, `0` = off) |
+
+The spending cap is summed from the logs of every project the user owns, so it survives a
+restart. It refuses a new run, studio turn or follow-up once reached, and **a run that
+crosses it part-way is stopped at its next event** (`kind: "stopped"`, resumable). Image
+and video generation are not metered in dollars and do not count toward it.
+
+The client IP comes from the console, which forwards it as `X-Sparrow-Client-IP` (from
+Cloudflare's `CF-Connecting-IP`, or the first `X-Forwarded-For` hop). The office believes
+that header only from a loopback peer — the console on the same machine. Request counters
+are in-process memory: right for one server, and the first thing to move to Redis for more.
+
+## Who may do what
+
+Every route but `/health` needs `Authorization: Bearer <access token>` — an Auth0 access
+token issued for this API (`aud` = `AUTH0_AUDIENCE`), RS256-signed by the tenant in
+`AUTH0_DOMAIN`. The office checks the signature, audience, issuer and expiry on every
+request and keeps no sessions: it is stateless. In practice the browser never sends one —
+the console's server adds it (`frontend/src/lib/office.ts`).
+
+| | needs |
+|---|---|
+| read a project (GET) | its owner, or the project shared with `public_read` |
+| anything that spends or changes (every non-GET, and `GET …/studio/suggestions`, which calls a model) | the `build:sites` permission **and** being the project's owner |
+| create a project | `build:sites`. The creator becomes its owner (`projects/<id>/access.json`) |
+| list projects | returns only the ones you may read; `owned: false` marks a shared one |
+
+A project you may not read answers 404 exactly like one that does not exist, so project ids
+cannot be probed. Projects made before sign-in existed belong to `SPARROW_LEGACY_OWNER`, or
+to nobody.
+
+```json
+PATCH /v1/projects/{id}   { "public_read": true }     -> owner only
+```
+
+Sharing is how a demo works: an interviewer signs in with no permissions, sees the shared
+projects — the finished site, its gates, its log — and can start nothing.
+
+**Local development:** `SPARROW_AUTH=off` skips all of this — one operator who owns every
+project, the way the API worked before sign-in. With neither Auth0 settings nor that flag,
+every request is a 503: the server fails closed.
 
 ## Stages
 
@@ -44,7 +150,7 @@ opening a fifth stop.
 
 ## The front of the funnel
 
-`POST /suggest` — completions for a half-typed prompt. An accelerator, never a step: it
+`POST /v1/suggestions` — completions for a half-typed prompt. An accelerator, never a step: it
 returns empty on any failure rather than an error, so a slow or broken completion never
 interrupts typing.
 
@@ -63,7 +169,7 @@ A closed gap is left alone. Asking which three loaves deepens a gap instead of c
 next one, and turns an interview into an interrogation.
 
 ```json
-POST /suggest   { "q": "a website for my bakery", "limit": 3 }
+POST /v1/suggestions   { "q": "a website for my bakery", "limit": 3 }
 -> { "gap": "offering",
      "hint": "Say what you make and who buys",
      "suggestions": [
@@ -75,12 +181,13 @@ POST /suggest   { "q": "a website for my bakery", "limit": 3 }
 could be completed. Each row extends the user's own sentence by one clause, so accepting
 one is progress rather than replacement.
 
-`POST /interview` — the submitted prompt becomes a Brief, **without creating the project**.
-The user sees what was inferred, corrects it, and only then commits. CLAUDE.md §2: nothing
-is generated until the brief exists and is right.
+`POST /v1/briefs` — the submitted prompt becomes a draft Brief, **without creating the
+project**. The draft is returned, not stored (so 200, not 201). The user sees what was
+inferred, corrects it, and only then commits with `POST /v1/projects`. CLAUDE.md §2:
+nothing is generated until the brief exists and is right.
 
 ```json
-POST /interview  { "prompt": "a site for my SOC 2 compliance startup, we sell to fintech
+POST /v1/briefs  { "prompt": "a site for my SOC 2 compliance startup, we sell to fintech
                               engineers who've been through a painful audit. dont use blue,
                               our competitor is blue" }
 -> {
@@ -121,35 +228,42 @@ true         false           offer "repair preview", not an iframe
 ```
 
 ```json
-POST /projects/{id}/rebind
+PUT /v1/projects/{id}/preview
 -> { "project_id": "…", "rebuilt": true, "config_rebound": true,
      "sections_rebound": ["Hero.tsx", "FeatureGrid.tsx"], "preview_bound": true }
 ```
 
-Idempotent — calling it on a bound project changes nothing and returns
+Idempotent, hence PUT — calling it on a bound project changes nothing and returns
 `rebuilt: false`, so the button is safe to leave enabled. It runs `pnpm build`,
 so allow up to a couple of minutes.
 
 ## Listing projects
 
 ```json
-GET /projects
-[ { "project_id": "i-want-to-make-a-site-for-my-voice-ai-ag-txgfb",
-    "readable": true,
-    "product_name": "voiceowl.ai",
-    "category": "B2B SaaS landing page",
-    "stage": "verify",
-    "version": 7,
-    "sections": 11,
-    "built": 9,
-    "assets": 8,
-    "has_design_system": true,
-    "has_preview": true,
-    "updated_at": 1787755412.7 } ]
+GET /v1/projects?limit=50
+{ "items": [ { "project_id": "i-want-to-make-a-site-for-my-voice-ai-ag-txgfb",
+               "readable": true,
+               "product_name": "voiceowl.ai",
+               "category": "B2B SaaS landing page",
+               "stage": "verify",
+               "version": 7,
+               "sections": 11,
+               "built": 9,
+               "assets": 8,
+               "has_design_system": true,
+               "has_preview": true,
+               "updated_at": 1787755412.7 } ],
+  "next_cursor": "WzE3ODc3NTU0MTIuNywgImktd2FudC…" }
 ```
 
 Newest first, by blackboard mtime — a dozen projects in directory order buries the
 one that was just being worked on.
+
+**Paging.** `limit` is 1–200 (default 50). Pass `next_cursor` back as `cursor` for the
+next page; it is `null` on the last one. The cursor is the (updated_at, id) of the last
+row seen, not an offset: a project touched while someone pages moves to the top, and an
+offset would then skip one row and show another twice. Treat it as opaque — a cursor the
+API did not issue is a 400.
 
 **`project_id` is the directory name and it is the only navigable id.** It used to
 report the id written INSIDE the blackboard, which a copied project inherits from
@@ -166,7 +280,7 @@ without parsing it. Show the card, don't crash the list.
 ## Creating a project
 
 ```json
-POST /projects
+POST /v1/projects                          -> 201, Location: /v1/projects/acme
 {
   "project_id": "acme",
   "product_name": "Acme Harness",
@@ -181,7 +295,7 @@ POST /projects
 }
 ```
 
-`product_name` comes from `/interview` and **must be passed through**. Pass an empty string
+`product_name` comes from `POST /v1/briefs` and **must be passed through**. Pass an empty string
 if the interviewer could not extract one; **GATE 1 then asks for it** and the run does not
 reach a generating stage until it is answered. Do not send a placeholder — the gate is the
 only place the name can be settled by the one party who knows it.
@@ -205,19 +319,43 @@ called so it renders the user's name instead of guessing one per call.
 `experiments/reactbits-01`, where changing that one line moved the design from austere to
 kinetic. Worth surfacing prominently in the UI rather than burying it.
 
-## Streaming a run
+## Runs
+
+A run is one leg of the pipeline — from wherever the project is paused to the next gate,
+the end, or a failure. It is a resource with its own URL:
 
 ```js
-const es = new EventSource(`/projects/${id}/advance`);
+const res = await fetch(`/v1/projects/${id}/runs`, { method: "POST" });
+// 202 (started) or 200 (one was already in flight — that one, nothing billed twice)
+const run = await res.json();
+// { id: "run_3f2a…", status: "running", stage: "sources",
+//   links: { self: "/v1/projects/{id}/runs/run_3f2a…",
+//            events: "/v1/projects/{id}/runs/run_3f2a…/events" } }
+
+const es = new EventSource(run.links.events);
 es.onmessage = (e) => {
   const { stage, kind, message, cost, spent } = JSON.parse(e.data);
-  // kind: started | progress | blocked | awaiting | done | failed
+  // kind: started | progress | blocked | awaiting | done | failed | stopped
 };
 es.addEventListener("end", () => es.close());
 ```
 
-The stream ends when the run hits a gate, finishes, or fails. On `awaiting`, call
-`GET /gate` for the question and options.
+**Read the events by the run's id, not by `current`.** A leg can reach its gate in
+milliseconds, before the second request arrives. By id, a finished run still replays
+its whole history and then ends; `current` would already be nothing. The project's
+latest run is kept until the next one starts; older ones are in `GET …/logs`.
+
+The run is driven on a server thread, so closing the stream — or the tab — does not stop
+it. To watch a run you did not start (another tab, a reload), read
+`GET /v1/projects/{id}/runs/current/events`: everything so far, then the live tail; it
+ends at once with `event: end` if nothing is running.
+
+`DELETE /v1/projects/{id}/runs/current` stops it: 202, and the run stops at its next
+event with `kind: "stopped"`, so no stage is cut off mid-write and the next run resumes
+the same stage. It also cancels a studio agent turn in flight. 409 if nothing is running.
+
+The stream ends when the run hits a gate, finishes, fails or is stopped. On `awaiting`,
+call `GET /v1/projects/{id}/gate` for the question and options.
 
 ## Gate 2 shows pictures, not prose
 
@@ -230,8 +368,8 @@ at real sizes, its buttons in its own colours, its signature in plain words. Alo
 them, a card showing **what the reference sites are actually painted with** — measured
 from computed styles, not guessed from a screenshot.
 
-    GET /projects/{id}/specimens/direction-0.png
-    GET /projects/{id}/specimens/sources.png
+    GET /v1/projects/{id}/specimens/direction-0.png
+    GET /v1/projects/{id}/specimens/sources.png
 
 The source card answers the real question behind light-versus-dark: *do you want what your
 competitors have, or deliberately not.* Its subtitle counts it — "2 of 3 use a dark
@@ -245,7 +383,7 @@ The options include one with `choice: "other"`. Answer it with a `note` and the 
 back to DESIGN and proposes three **new** directions against that instruction:
 
 ```json
-POST /projects/{id}/gate  { "choice": "other", "note": "darker, not beige" }
+POST /v1/projects/{id}/gate/answers  { "choice": "other", "note": "darker, not beige" }
 ```
 
 The note is passed in as a correction to be taken literally, not a nuance to blend. A
@@ -260,7 +398,7 @@ returns the same one, and an approve/reject gate would be inert.
 Instead the stage proposes **three directions up front**, each ruling out the last:
 
 ```json
-GET /projects/{id}/directions
+GET /v1/projects/{id}/directions
 [{ "index": 0, "signature": "The Review Gutter — …",
    "atmosphere": "…", "type": "Recursive / Public Sans",
    "revised": "what the uniqueness pass discarded" }, …]
@@ -269,7 +407,7 @@ GET /projects/{id}/directions
 Answer with the index:
 
 ```json
-POST /projects/{id}/gate   { "choice": 0 }
+POST /v1/projects/{id}/gate/answers   { "choice": 0 }
 ```
 
 "Which of these" is answerable by a business owner. "Is this good" is not.
@@ -288,7 +426,7 @@ restyle *to*) and before `assets` runs.
 ### What the gate asks
 
 ```json
-GET /projects/{id}/gate
+GET /v1/projects/{id}/gate
 { "awaiting": true, "gate": "gate:assets",
   "question": "9 image(s) go on this page. For each one: use your own file, have one
                generated from the description, or leave it out?",
@@ -302,7 +440,7 @@ GET /projects/{id}/gate
         { "choice": "upload",   "label": "Use my own image",
           "detail": "Restyled to the chosen design direction. Any text it gains that the
                      original did not have is rejected.",
-          "post_file_to": "/projects/{id}/assets/product-showcase-1" },
+          "put_file_to": "/v1/projects/{id}/assets/product-showcase-1" },
         { "choice": "generate", "label": "Generate one from this description" },
         { "choice": "skip",     "label": "No image — build the section from type and layout" }
       ] } ] }
@@ -314,7 +452,7 @@ would be made from and what an uploaded one is expected to show. `prominence` is
 whether to go and find a real screenshot needs to know whether it will be the biggest
 thing on the page or a 200px tile.
 
-The same list is readable on its own at `GET /projects/{id}/assets`, before the gate and
+The same list is readable on its own at `GET /v1/projects/{id}/assets`, before the gate and
 after it, so the interface never keeps its own copy.
 
 ### The other half: invented facts
@@ -357,7 +495,7 @@ real dashboard screenshot for the hero and nothing at all for the integrations s
 global choice forces them to fabricate the second or lose the first.
 
 ```json
-POST /projects/{id}/gate
+POST /v1/projects/{id}/gate/answers
 { "assets":  { "product-showcase-1": "upload",
                "feature-grid-1": "generate",
                "logo-wall-1": "skip", "testimonial-1": "skip" },
@@ -382,14 +520,14 @@ discard the facts the user just typed.
 ### Uploading
 
 ```
-POST /projects/{id}/assets/{asset_id}
+PUT /v1/projects/{id}/assets/{asset_id}
 Content-Type: multipart/form-data     file=@dashboard.png
 -> { "asset_id": "product-showcase-1", "stored": "product-showcase-1.png",
      "bytes": 1232923,
      "next": "answer the asset gate with this asset set to 'upload'" }
 ```
 
-PNG, JPEG or WebP, up to 25MB. **Post the file first, then answer the gate.** Answering
+PNG, JPEG or WebP, up to 25MB. **Put the file first, then answer the gate.** PUT, because a slot holds one file and a second one replaces it. Answering
 `"upload"` for an asset with no file is a `400`, not a quiet fall back to `generate` — a
 silent fallback is exactly how every site in this category ends up full of pictures nobody
 chose. An upload posted before the gate is answered survives the gate being re-asked, so a
@@ -518,21 +656,22 @@ this gate existed has no plan on disk and generates everything, exactly as it di
 - **SSE, not websockets** — one-way progress is all a run needs.
 - **Costs are live.** Every event carries its own `cost` and the running `spent`. A full
   run is roughly $1.10; worth showing, since users are spending real money per click.
-- **Preview is the real static export**, so it can go straight in an iframe. Its HTML is
-  built for a site root, so root-absolute `/_next/…` and `/assets/…` references are
-  rewritten to the `/projects/{id}/preview` prefix on the way out. Without that the page
-  renders as unstyled text with no images, which looks like a failed build rather than
-  wrong paths. The `out/` directory itself stays portable — nothing is baked in at build
-  time.
-- **Old projects may be unreadable.** The schema moved during development; `GET /projects`
+- **Preview is the real static export**, so it can go straight in an iframe. It is built
+  with `basePath` set to `/projects/{id}/preview`, so Next emits that prefix everywhere —
+  including inside the RSC payload, which an HTML rewrite on the way out could not reach.
+  That is also why the preview is the one route not under `/v1`: the path is baked into
+  every export.
+- **Old projects may be unreadable.** The schema moved during development; `GET /v1/projects`
   flags those rather than failing.
 - **`_RUNS` is in-process.** Restarting the server loses stage position, though nothing on
   the blackboard. Fine for one machine; needs Redis before more than one.
 - **Disconnecting does not stop the run.** Deliberate: closing a tab should not throw away
-  eight minutes of extraction already paid for. Reconnect with `GET /projects/{id}` for
-  the current stage, `advancing`, and the log so far.
-- **A second `/advance` while one is in flight returns 409.** Two generators over the same
-  stages write the same files and bill twice, so it is refused rather than queued.
+  eight minutes of extraction already paid for. Reconnect with
+  `GET /v1/projects/{id}/runs/current/events` for everything so far and the live tail, or
+  `GET /v1/projects/{id}` for the current stage, `advancing`, and the log.
+- **A second `POST …/runs` while one is in flight returns that run (200), not a new
+  one.** Two generators over the same stages would write the same files and bill twice,
+  so there is only ever one; a second caller attaches to it.
 - **The asset gate answer has a different shape from the others.** Gate 2 takes a
   `choice`; the asset gate takes an `assets` map and rejects a bare `choice`. Worth a
   distinct component rather than reusing the gate widget.
@@ -552,8 +691,8 @@ Four kinds: `http`, `stage`, `llm`, `error`. Correlated by `trace_id` (one per r
 `span_id` (one per model call), carried in a contextvar so an agent deep in the stack does
 not have to be handed them.
 
-    GET /projects/{id}/logs?kind=llm&limit=200     replay
-    GET /projects/{id}/logs/summary                what it cost, by agent
+    GET /v1/projects/{id}/logs?kind=llm&limit=200  replay
+    GET /v1/projects/{id}/logs/summary             what it cost, by agent
 
 ### Model calls
 
@@ -580,7 +719,7 @@ client's real material, so it is opt-in.
 ### Summary
 
 ```json
-GET /projects/acme/logs/summary
+GET /v1/projects/acme/logs/summary
 { "llm_calls": 34, "total_cost": 1.1043, "wall_seconds": 712.4,
   "by_agent": { "builder": {"calls": 6, "cost": 0.8718, "in": 17862, "out": 27532},
                 "design_director": {"calls": 3, "cost": 0.3413, …} } }
@@ -593,6 +732,6 @@ GET /projects/acme/logs/summary
 The same events print readably to stderr:
 
     llm   builder          gpt-5.6-sol         3,002 in (90% cached)  5,593 out  $0.1828  47210ms
-    http  POST   /projects/acme/advance        200 5393ms
+    http  POST   /v1/projects/acme/runs        202 12ms
 
 `SPARROW_LOG_LEVEL=WARNING` quietens it without affecting what is written to disk.

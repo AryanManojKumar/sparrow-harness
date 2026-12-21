@@ -53,7 +53,11 @@ const perfDue = files.some((f) =>
 );
 
 console.log(`check:changed — ${files.length} frontend file(s) changed${staged ? " (staged)" : ""}`);
-const bin = (name) => `./node_modules/.bin/${name}`;
+// On Windows the .bin entries are `.cmd` shims, and Node refuses to spawn a
+// .cmd without a shell — so every step "failed" without ever running, which
+// read as four broken checks and blocked every commit made from Windows.
+const windows = process.platform === "win32";
+const bin = (name) => (windows ? `node_modules\\.bin\\${name}.cmd` : `./node_modules/.bin/${name}`);
 const steps = [];
 if (code.some((f) => /\.tsx?$/.test(f))) steps.push(["typecheck", bin("tsc"), ["--noEmit"]]);
 if (code.length) steps.push(["lint", bin("eslint"), ["--max-warnings", "0", ...code]]);
@@ -65,7 +69,7 @@ if (src.length)
 let failed = false;
 for (const [label, cmd, args] of steps) {
   console.log(`\n▸ ${label}`);
-  if (spawnSync(cmd, args, { stdio: "inherit" }).status !== 0) {
+  if (spawnSync(cmd, args, { stdio: "inherit", shell: windows }).status !== 0) {
     failed = true;
     console.error(`✗ ${label} failed`);
   }

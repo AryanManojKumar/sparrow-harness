@@ -110,6 +110,40 @@ def test_answering_what_the_first_version_already_did_changes_nothing(tmp_path, 
     assert msg == "" and done == []
 
 
+def test_a_failed_image_can_be_asked_for_again(tmp_path, monkeypatch):
+    """The homestay shipped six flat placeholders where generation failed, and
+    answering "generate" in the follow-ups did nothing: it matched what the
+    first version had "used"."""
+    run = fast_project(tmp_path, {"nav": ["the company wordmark"],
+                                  "hero": ["a product shot"]})
+    drain(steps.step_asset_gate(run))
+    (run.dir / steps.PENDING_ASSETS).write_text(json.dumps(["hero-1"]))   # still a stand-in
+    monkeypatch.setattr("sparrow.workshop.client.Workshop.__init__",
+                        lambda self, *a, **k: None)
+    msg, done = agent_build.followup_message(
+        run, {"nav-logo": "wordmark", "hero-1": "generate"}, {})
+    assert done == ["hero-1"], "the wordmark is still a no-op; the failed image is not"
+    assert "could not be made" in msg and "generate_asset" in msg
+
+    agent_build.mark_followups(run, done)
+    assert steps.pending_assets(run) == set(), "the agent replaces it now"
+
+
+def test_the_console_is_told_which_generations_failed(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from sparrow import api
+
+    run = fast_project(tmp_path, {"nav": ["the company wordmark"],
+                                  "hero": ["a product shot"]})
+    drain(steps.step_asset_gate(run))
+    (run.dir / steps.PENDING_ASSETS).write_text(json.dumps(["hero-1"]))
+    monkeypatch.setattr(api, "_run_for", lambda pid: run)
+    monkeypatch.setattr(api, "PROJECTS", run.dir.parent)
+    body = TestClient(api.app).get(f"/v1/projects/{run.dir.name}/followups").json()
+    used = {o["asset_id"]: o["used"] for o in body["options"] if "asset_id" in o}
+    assert used == {"nav-logo": "wordmark", "hero-1": "failed"}
+
+
 def test_an_uploaded_logo_is_pushed_and_named_in_the_instruction(tmp_path, monkeypatch):
     run = fast_project(tmp_path, {"nav": ["the company wordmark"],
                                   "hero": ["a product shot"]})
