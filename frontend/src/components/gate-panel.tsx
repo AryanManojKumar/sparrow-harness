@@ -197,7 +197,7 @@ export function GatePanel({
     >
       <p
         className={cn(
-          "text-foreground",
+          "whitespace-pre-line text-foreground",
           wide ? "mb-5 text-lg font-medium tracking-tight" : "mb-3 text-sm"
         )}
       >

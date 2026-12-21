@@ -54,8 +54,12 @@ reported bug.
 The console **renders state and dispatches intent**. The office API (`backend/`, :8000)
 owns every stage, gate, decision, spend figure and piece of provenance; the console shows
 what the API returned and never infers it. It never talks to a model provider, the
-workshop or the gateway, and never holds a key. The only environment value it reads is
-`NEXT_PUBLIC_API_URL` — and everything `NEXT_PUBLIC_*` is public.
+workshop or the gateway, and never holds a key. **The browser calls only this origin**
+(`/api/*`, previews at `/projects/{id}/preview/`); the console's server forwards to the
+office with the user's token (`src/lib/office.ts`). Server-only settings — `SPARROW_API_URL`,
+`AUTH0_*`, `SPARROW_AUTH` — are read in `src/lib/auth0.ts` and `src/lib/office.ts` and nowhere
+else. **No `NEXT_PUBLIC_*` variable exists, and none may be added for anything secret** —
+everything `NEXT_PUBLIC_*` is compiled into the public bundle.
 
 ## Stack & commands
 
@@ -112,8 +116,8 @@ src/lib/            transport (api.ts, suggest.ts), pure helpers (urls, utils), 
 
 ## Requests & async
 
-- **Billable calls** — `/interview`, `/suggest`, `/projects/{id}/advance`, `/gate` answers,
-  `/studio/turns`, rebuilds — cost real money. They are **never called automatically or
+- **Billable calls** — `POST /v1/briefs`, `/v1/suggestions`, `/v1/projects/{id}/runs`, gate
+  answers, `/studio/turns`, rebuilds — cost real money. They are **never called automatically or
   as a side effect of opening a screen, never retried, and guarded against double fire**
   (an in-flight flag checked in the handler; `disabled` alone does not stop Enter or a fast
   double click). Show the running spend where they are triggered.
@@ -121,6 +125,8 @@ src/lib/            transport (api.ts, suggest.ts), pure helpers (urls, utils), 
 - User-driven requests are **cancellable**: an `AbortController` per request, aborted on
   unmount and when a newer request supersedes it (typing in the prompt box).
 - A run is **one** server-sent-events stream (`advance` or `follow`), closed on unmount.
+  `advance` starts a run and reads that run's events by id, never `current` — a leg can
+  reach its gate before the second request lands.
   Opening a project follows a run already in flight; it never starts one.
 - Background data (plans, asset lists, pages, ideas) is applied in a transition.
 
@@ -142,8 +148,8 @@ returns the UI to an interactive state with a way to retry.
 
 ## Errors
 
-The API returns FastAPI's `{ "detail": … }`. It is turned into user-facing text in
-`src/lib`, in one place; never show a raw status, `answer gate failed (400)`, or a stack.
+The API returns RFC 9457 problem details, `{ type, title, status, detail }`, and
+`detail` is always a string. It is turned into user-facing text in `src/lib`, in one place; never show a raw status, `answer gate failed (400)`, or a stack.
 A gate refusal (400) keeps the gate open with the reason on it.
 
 ## The preview iframe (the hard part)
@@ -156,10 +162,12 @@ address bar can follow it and **Select** can inspect it. Rules:
   shift into ours.
 - Links into it come only from paths the API returned, under the project's preview base.
 - **Security, not yet solved:** same-origin means the generated site's JavaScript — which
-  a model wrote — runs with the console's privileges and could read `sessionStorage` or
-  call the API. Do not widen this (no tokens or secrets reachable from the page). The fix
-  is a separate preview origin and a `postMessage` inspector — the office/workshop split
-  applied to the browser.
+  a model wrote — runs with the console's privileges. It cannot read the session cookie
+  (HttpOnly) or a token (none exists in the browser), but it can read `sessionStorage`, and
+  a `fetch('/api/…')` from it carries the owner's cookie, so it **can call the API as the
+  signed-in owner**. Do not widen this (no tokens or secrets reachable from the page). The
+  fix is a separate preview origin and a `postMessage` inspector — the office/workshop
+  split applied to the browser.
 
 ## AI output is untrusted text
 
@@ -170,10 +178,21 @@ component chosen deliberately.
 
 ## Auth
 
-Not built — deferred until the product is finished (decision recorded 2026-11-16). When
-it lands: access token in memory only, never in `localStorage`, `sessionStorage`, a URL or
-a log; refresh in one interceptor-style place in `src/lib`; screens never do their own 401
-handling.
+Auth0, as a backend-for-frontend: **the browser never holds a token.**
+
+- Sign-in, callback and logout are Auth0's routes (`/auth/login`, `/auth/logout`, …),
+  served by `src/proxy.ts`. A page requested without a session is redirected to login there.
+- The session is one encrypted HttpOnly cookie. The access token inside it is read only by
+  `forwardToOffice` on the server, which adds it to the forwarded request and renews it
+  with the refresh token when it expires. `/auth/access-token` is switched off
+  (`enableAccessTokenEndpoint: false`) and must stay off — it would hand the token to
+  browser JavaScript.
+- Never put a token, session data or user id in `localStorage`, `sessionStorage`, a URL or a
+  log.
+- A 401 from `/api` means the session lapsed. `call()` in `src/lib/api.ts` sends the page to
+  login and back — that is the one place; screens never handle a 401 themselves.
+- Hiding a control from a viewer is presentation. The office decides: it answers 403 to a
+  user without `build:sites`, and 404 for a project the user may not see.
 
 ## Security
 
@@ -253,7 +272,7 @@ is not real. Close them deliberately, one per change. Counts measured 2026-11-18
 |---|---|
 | Flat `src/components/`; target is `features/home`, `features/workspace/{gates,studio,preview}`, `shared/ui`, `lib/api/*` | whole tree |
 | 7 files over 300 lines | studio-panel 1009, build-workspace 640, preview-pane 550, gate-panel 542, prompt-console 385, build-feed 341, lib/api.ts 566 |
-| 5 `eslint-disable … known debt` for `set-state-in-effect` / `refs` | `grep -rn "known debt" src` |
+| 4 `eslint-disable … known debt` for `set-state-in-effect` / `refs` | `grep -rn "known debt" src` |
 | Requests not cancellable (`AbortController` in 2 places) | lib/api.ts, lib/suggest.ts |
 | No single error mapper — error text built per call | lib/api.ts |
 | URL rule shown below the reference box, not beside Send | prompt-console.tsx |

@@ -68,6 +68,11 @@ class Project:
         return self.dir / "launcher.sh"
 
     @property
+    def turns(self) -> Path:
+        """One JSON line per studio turn: what was asked, what came of it."""
+        return self.dir / "turns.jsonl"
+
+    @property
     def dossier(self) -> Path:
         return self.workspace / "AGENTS.md"
 
@@ -129,7 +134,17 @@ def save_asset(proj: Project, name: str, data: bytes, replace: bool = False) -> 
     while target.exists() and not replace:
         target, n = folder / f"{stem}-{n}.{ext}", n + 1
     target.write_bytes(data)
-    return target.relative_to(proj.workspace).as_posix()
+    rel = target.relative_to(proj.workspace).as_posix()
+    # Into the built export too, when there is one. Generation finishes in the
+    # background (gateway.generate_asset), so the real file often lands AFTER
+    # the build that copied its placeholder into out/ — and the preview serves
+    # out/. Mirroring it there puts the real image on the live preview without
+    # a rebuild; the next build copies it again from public/ anyway.
+    if proj.export.is_dir():
+        mirror = proj.export / rel.removeprefix("public/")
+        mirror.parent.mkdir(parents=True, exist_ok=True)
+        mirror.write_bytes(data)
+    return rel
 
 
 class _Links(HTMLParser):
@@ -212,6 +227,9 @@ def pack(workspace: Path) -> bytes:
     return buf.getvalue()
 
 
+IMPORTED = "Imported the generated site"
+
+
 def import_workspace(proj: Project, archive: bytes) -> None:
     """Replace the project's workspace with the archive, then checkpoint it."""
     if len(archive) > MAX_ARCHIVE:
@@ -243,10 +261,22 @@ def import_workspace(proj: Project, archive: bytes) -> None:
         prev = proj.home / "sessions.prev"
         shutil.rmtree(prev, ignore_errors=True)
         sessions.rename(prev)
+    if proj.turns.is_file():              # the turns' notes were about it too
+        proj.turns.replace(proj.dir / "turns.prev.jsonl")
     if not proj.git_dir.is_dir():
         _git(proj, "init", "-q")
     _write_exclude(proj)
-    checkpoint(proj, "Imported the generated site")
+    checkpoint(proj, IMPORTED)
+
+
+def since_import(proj: Project, limit: int = 5) -> list[str]:
+    """Checkpoint titles after the latest import, oldest first."""
+    rows: list[str] = []
+    for c in checkpoints(proj, limit=50):
+        if c["message"] == IMPORTED:
+            break
+        rows.append(c["message"])
+    return list(reversed(rows[:limit]))
 
 
 def _write_exclude(proj: Project) -> None:
@@ -264,7 +294,7 @@ def write_dossier(proj: Project, text: str) -> None:
     when — so it is appended here rather than sent by the office.
     """
     _write_exclude(proj)
-    rows = [c for c in checkpoints(proj) if c["message"] != "Imported the generated site"]
+    rows = [c for c in checkpoints(proj) if c["message"] != IMPORTED]
     if rows:
         text += ("\n## Changes already made in the studio (newest first)\n\n"
                  + "\n".join(f"- {c['message']}" for c in rows[:30]) + "\n")

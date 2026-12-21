@@ -843,10 +843,10 @@ def step_design(run: Run, alternatives: int = 3) -> Iterator[Event]:
         adopt_direction(run, 0)
         yield Event(Stage.DESIGN, "done",
                     f"direction adopted: {seen[0].signature[:120]}",
-                    {"specimen": f"/projects/{run.project_id}/specimens/direction-0.png"})
+                    {"specimen": f"/v1/projects/{run.project_id}/specimens/direction-0.png"})
         return
 
-    prefix = f"/projects/{run.project_id}/specimens"
+    prefix = f"/v1/projects/{run.project_id}/specimens"
     dark_count = sum(1 for p in pals.values() if p.dark)
     raise Halt(GateRequest(
         Stage.GATE_DESIGN,
@@ -2171,7 +2171,7 @@ def step_asset_gate(run: Run) -> Iterator[Event]:
         return
 
     save_plan(run, plan)
-    upload_url = f"/projects/{run.project_id}/assets"
+    upload_url = f"/v1/projects/{run.project_id}/assets"   # PUT the file here
     parts = []
     if plan:
         parts.append(f"{len(plan)} image(s) go on this page — for each one: use "
@@ -2315,7 +2315,7 @@ def _portrait_choices(a: dict, upload_url: str) -> list[dict]:
                    "never redrawn. Two of three reference portfolios put the "
                    "person on the page; this is where yours goes.",
          "accepts": "PNG, JPEG or WebP",
-         "post_file_to": f"{upload_url}/{a['id']}"},
+         "put_file_to": f"{upload_url}/{a['id']}"},
         {"choice": "skip",
          "label": "No photo — build the section from type and layout"},
     ]
@@ -2349,7 +2349,7 @@ def _video_choices(a: dict, upload_url: str) -> list[dict]:
                     "invented. A screen recording is the real thing."
                     if recording else " A short silent loop works best.")),
         "accepts": "MP4, WebM or MOV",
-        "post_file_to": f"{upload_url}/{a['id']}",
+        "put_file_to": f"{upload_url}/{a['id']}",
     }
     generate = {
         "choice": "generate",
@@ -2371,13 +2371,13 @@ def _image_choices(a: dict, upload_url: str) -> list[dict]:
          "label": "Use my own image",
          "detail": "Restyled to the chosen design direction. Any text it "
                    "gains that the original did not have is rejected.",
-         "post_file_to": f"{upload_url}/{a['id']}"},
+         "put_file_to": f"{upload_url}/{a['id']}"},
         {"choice": "as_is",
          "label": "Use my image exactly as it is",
          "detail": "No privacy scrub and no restyle — for pictures that are "
                    "already public, like your own store screenshots or "
                    "marketing art. Choose this only if it shows no customer data.",
-         "post_file_to": f"{upload_url}/{a['id']}"},
+         "put_file_to": f"{upload_url}/{a['id']}"},
         {"choice": "generate",
          "label": "Generate one from this description"},
         {"choice": "skip",
@@ -2403,7 +2403,7 @@ def _logo_choices(a: dict, upload_url: str) -> list[dict]:
                    "logo redraws the letterforms, and that is your trademark "
                    "coming back subtly wrong.",
          "accepts": "PNG, JPEG, WebP or SVG",
-         "post_file_to": f"{upload_url}/{a['id']}"},
+         "put_file_to": f"{upload_url}/{a['id']}"},
         {"choice": "wordmark",
          "label": "No logo file — set the name as a wordmark",
          "detail": "The product name in the design direction's display "
@@ -2444,8 +2444,8 @@ def record_asset_decisions(run: Run, decisions: dict[str, str]) -> list[dict]:
                    "mark or it is your name" if _kind(a) == "logo" else ""))
         if choice in ("upload", "as_is") and not a.get("upload"):
             raise ValueError(
-                f"{a['id']} was answered '{choice}' but no file has been posted to "
-                f"/projects/{run.project_id}/assets/{a['id']} yet")
+                f"{a['id']} was answered '{choice}' but no file has been put to "
+                f"/v1/projects/{run.project_id}/assets/{a['id']} yet")
         a["decision"] = choice
     save_plan(run, plan)
 
@@ -2884,6 +2884,21 @@ def step_assets(run: Run) -> Iterator[Event]:
         f = futures.get(a["id"])
         return f.result() if f is not None else _produce(a)
 
+    # Assets whose generation failed. ONE failure used to end the loop: on a
+    # real run Azure answered one call with an empty completion after the
+    # third image, and the eight still to come — already queued, some already
+    # paid for — were never collected. The page shipped with flat placeholders
+    # where seven photographs should have been. Now a failure costs that one
+    # asset; its placeholder stays, and so does the pending marker, so the
+    # next run makes only what is missing (`prior` keeps the rest).
+    failed: list[str] = []
+
+    def could_not_make(aid: str, e: BaseException) -> Event:
+        failed.append(aid)
+        return Event(Stage.ASSETS, "blocked",
+                     f"{aid}: could not be made ({type(e).__name__}: {str(e)[:160]}) — "
+                     "its placeholder stays, and the next run tries it again")
+
     for a in plan:
         # Everything finished before this one, persisted. If the asset below
         # raises, the work already paid for survives the crash and `prior` keeps
@@ -3041,7 +3056,12 @@ def step_assets(run: Run) -> Iterator[Event]:
             # branding check (there is no legible brand in footage that is
             # deliberately out of focus), and a different file extension.
             path = path.with_suffix(".mp4")
-            path.write_bytes(produced(a))
+            try:
+                video_bytes = produced(a)
+            except Exception as e:  # noqa: BLE001 — one asset, not the stage
+                yield could_not_make(aid, e)
+                continue
+            path.write_bytes(video_bytes)
             # MEASURED, not assumed. This said 1280x720 whatever the file was,
             # and the builder is told to respect an asset's aspect ratio — so a
             # 1920x1080 loop arrived described as 720p and a portrait rail would
@@ -3063,7 +3083,11 @@ def step_assets(run: Run) -> Iterator[Event]:
             # browser tab — and with nothing given it invents one, which is
             # where "Off-Hook" came from on a site whose owner never used that
             # word.
-            made_bytes = produced(a)
+            try:
+                made_bytes = produced(a)
+            except Exception as e:  # noqa: BLE001 — one asset, not the stage
+                yield could_not_make(aid, e)
+                continue
             path.write_bytes(made_bytes)
             provenance = Provenance.GENERATED
             scrubbed = []
@@ -3079,8 +3103,17 @@ def step_assets(run: Run) -> Iterator[Event]:
             # images on the page. Naming the product in the prompt makes that
             # much less likely; only reading the image back makes it visible when
             # it happens anyway.
-            brand = cur.check_branding(made_bytes, bb.brief.product_name)
-            if not brand.ok:
+            try:
+                brand = cur.check_branding(made_bytes, bb.brief.product_name)
+            except Exception as e:  # noqa: BLE001 — the image exists; only the read-back failed
+                # A check that could not run is not a check that failed: the
+                # image is made and paid for. Keep it, and say it was not read.
+                brand = None
+                rejected.append(f"branding not checked — {type(e).__name__}")
+                yield Event(Stage.ASSETS, "progress",
+                            f"{aid}: kept, but the check that reads its text back did "
+                            f"not run ({type(e).__name__}) — look at it yourself")
+            if brand is not None and not brand.ok:
                 rejected.append(f"branding not confirmed — {brand.reason()}")
                 yield Event(Stage.ASSETS, "blocked",
                             f"{aid}: this image does not show your name. "
@@ -3111,7 +3144,17 @@ def step_assets(run: Run) -> Iterator[Event]:
     if rejected:
         yield Event(Stage.ASSETS, "blocked",
                     f"assets not recorded ({rejected.code}): {rejected.message}")
-    (run.dir / PENDING_ASSETS).unlink(missing_ok=True)
+    if failed:
+        # The marker stays: the stage is not finished, and the next run makes
+        # exactly these (everything in `made` is kept as `prior`). Narrowed to
+        # them: left whole, it still named the images that WERE made, and the
+        # follow-ups offered to "retry" eleven images of which five had failed.
+        (run.dir / PENDING_ASSETS).write_text(json.dumps(sorted(set(failed))))
+        yield Event(Stage.ASSETS, "blocked",
+                    f"{len(failed)} of {len(queue)} generation(s) failed and keep their "
+                    f"placeholders: {', '.join(failed)} — run again to retry only those")
+    else:
+        (run.dir / PENDING_ASSETS).unlink(missing_ok=True)
     tally = {}
     for m in made:
         tally[m.provenance.value] = tally.get(m.provenance.value, 0) + 1
@@ -4116,5 +4159,24 @@ def make_workspace(run: Run, scaffold: Path) -> None:
         f'  // silently and nothing animates.\n'
         f'  basePath: "{base}",\n'
         f'  assetPrefix: "{base}",'))
-    subprocess.run(["pnpm", "install", "--frozen-lockfile"], cwd=ws, check=True,
+    # The agent builder builds in the workshop, against ONE shared
+    # node_modules mounted read-only into its jail (workshop/jail.py); the
+    # source is shipped there without node_modules (workshop/store.py). An
+    # install here was ~560 MB per project that nothing read — and it is the
+    # reason the office no longer needs Node at all when it runs on its own
+    # machine. Only the section-by-section builder builds in the office.
+    from sparrow import agent_build
+    if not agent_build.enabled():
+        install_deps(ws)
+
+
+def install_deps(ws: Path) -> None:
+    """`pnpm install` in an office-side workspace — for the section builder,
+    and for repairing a preview that was built here. `shutil.which` finds
+    `pnpm.cmd` on Windows, where a bare "pnpm" cannot be launched."""
+    pnpm = shutil.which("pnpm")
+    if pnpm is None:
+        raise RuntimeError("pnpm is not installed on this machine, and this "
+                           "workspace is built here (SPARROW_BUILDER=sections)")
+    subprocess.run([pnpm, "install", "--frozen-lockfile"], cwd=ws, check=True,
                    capture_output=True)

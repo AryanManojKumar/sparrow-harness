@@ -105,7 +105,10 @@ cmd_up() {
     echo "installing the browser it uses to read reference sites …"
     ( cd "$ROOT/backend" && uv run playwright install chromium )
   fi
-  ( cd "$ROOT/backend" && nohup uv run sparrow serve --port "$PORT" \
+  # One person, on their own machine, bound to 127.0.0.1 (serve's default):
+  # the single-operator mode, with no sign-in. A hosted demo uses Auth0
+  # through the console instead (RUNNING.md §2.1).
+  ( cd "$ROOT/backend" && SPARROW_AUTH=off nohup uv run sparrow serve --port "$PORT" \
       >"$LOGFILE" 2>&1 & echo $! >"$PIDFILE" )
   printf 'starting'
   for _ in $(seq 1 90); do
@@ -145,7 +148,7 @@ cmd_interview() {
   require_up
   [ $# -ge 1 ] || die 'usage: site interview "<what the business does>"'
   local out="${SPARROW_BRIEF:-/tmp/sparrow-brief.json}"
-  api POST /interview "$(fmt interview_body "$1")" | tee "$out" | fmt pp
+  api POST /v1/briefs "$(fmt interview_body "$1")" | tee "$out" | fmt pp
   echo
   echo "brief saved to $out — correct it there, then:"
   echo "  bin/site new <project-id> --brief $out --url https://…"
@@ -165,7 +168,7 @@ cmd_new() {
   done
   [ -n "$brief" ] && [ -f "$brief" ] || die "--brief must point at the file 'site interview' wrote"
   [ ${#urls[@]} -gt 0 ] || echo "note: no --url given. The design agent has no reference site to work from." >&2
-  api POST /projects "$(fmt create_body "$id" "$brief" ${urls[@]+"${urls[@]}"})" | fmt pp
+  api POST /v1/projects "$(fmt create_body "$id" "$brief" ${urls[@]+"${urls[@]}"})" | fmt pp
   echo
   echo "created — now run:  bin/site advance $id"
 }
@@ -173,13 +176,17 @@ cmd_new() {
 cmd_advance() {
   require_up
   local id="${1:?usage: site advance <project-id>}"
-  curl -sS -N -X POST "$API/projects/$id/advance" | fmt advance
+  # Start the run, then stream THAT run's events by its URL. A leg can reach
+  # its gate before a second request arrives; by id it still replays in full.
+  local events
+  events="$(api POST "/v1/projects/$id/runs" | fmt run-events)" || exit 1
+  curl -sS -N "$API$events" | fmt advance
   echo
   cmd_gate "$id"
 }
 
-cmd_gate()   { require_up; api GET "/projects/${1:?}/gate" | fmt gate; }
-cmd_answer() { require_up; api POST "/projects/${1:?}/gate" "${2:?usage: site answer <id> '<json>'}" | fmt pp; }
+cmd_gate()   { require_up; api GET "/v1/projects/${1:?}/gate" | fmt gate; }
+cmd_answer() { require_up; api POST "/v1/projects/${1:?}/gate/answers" "${2:?usage: site answer <id> '<json>'}" | fmt pp; }
 
 cmd_specimens() {
   local id="${1:?usage: site specimens <project-id>}"
@@ -194,15 +201,15 @@ cmd_upload() {
   require_up
   local id="${1:?}" asset="${2:?}" file="${3:?usage: site upload <id> <asset-id> <file>}"
   [ -f "$file" ] || die "no such file: $file"
-  curl -sS -X POST "$API/projects/$id/assets/$asset" -F "file=@$file" | fmt pp
+  curl -sS -X PUT "$API/v1/projects/$id/assets/$asset" -F "file=@$file" | fmt pp
   echo "now answer the asset gate with this asset set to \"upload\"."
 }
 
-cmd_assets()   { require_up; api GET "/projects/${1:?}/assets" | fmt pp; }
-cmd_status()   { require_up; api GET "/projects/${1:?}" | fmt status; }
-cmd_projects() { require_up; api GET /projects | fmt projects; }
-cmd_logs()     { require_up; api GET "/projects/${1:?}/logs?limit=200" | fmt pp; }
-cmd_rebind()   { require_up; api POST "/projects/${1:?}/rebind" | fmt pp; }
+cmd_assets()   { require_up; api GET "/v1/projects/${1:?}/assets" | fmt pp; }
+cmd_status()   { require_up; api GET "/v1/projects/${1:?}" | fmt status; }
+cmd_projects() { require_up; api GET "/v1/projects?limit=200" | fmt projects; }
+cmd_logs()     { require_up; api GET "/v1/projects/${1:?}/logs?limit=200" | fmt pp; }
+cmd_rebind()   { require_up; api PUT "/v1/projects/${1:?}/preview" | fmt pp; }
 
 cmd_rebuild() {
   require_up
@@ -216,7 +223,7 @@ cmd_rebuild() {
     esac
   done
   [ -n "$sections" ] || die "--sections is required, e.g. --sections pricing,faq"
-  api POST "/projects/$id/rebuild" "$(fmt rebuild_body "$sections" "$stage")" | fmt pp
+  api POST "/v1/projects/$id/rebuilds" "$(fmt rebuild_body "$sections" "$stage")" | fmt pp
   echo "queued — now run:  bin/site advance $id"
 }
 

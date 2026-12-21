@@ -114,7 +114,7 @@ def test_the_logo_gate_offers_exactly_upload_or_wordmark(tmp_path):
     logo = next(o for o in gate.options if o["kind"] == "logo")
     assert [c["choice"] for c in logo["choices"]] == ["upload", "wordmark"], \
         "two options, in this order — there is no generate and no skip"
-    assert logo["choices"][0]["post_file_to"] == "/projects/t/assets/nav-logo"
+    assert logo["choices"][0]["put_file_to"] == "/v1/projects/t/assets/nav-logo"
 
     image = next(o for o in gate.options if o["kind"] == "image")
     assert {c["choice"] for c in image["choices"]} == {"upload", "as_is", "generate", "skip"}
@@ -161,7 +161,7 @@ def test_the_gate_offers_four_choices_per_image(tmp_path):
         assert {c["choice"] for c in option["choices"]} == {"upload", "as_is", "generate", "skip"}
         assert option["brief"] and option["section_id"] and option["prominence"]
     upload = gate.options[0]["choices"][0]
-    assert upload["post_file_to"] == "/projects/t/assets/hero-1"
+    assert upload["put_file_to"] == "/v1/projects/t/assets/hero-1"
 
 
 def test_every_image_must_be_decided_individually(tmp_path):
@@ -191,7 +191,7 @@ def test_upload_without_a_file_is_refused_rather_than_quietly_generated(tmp_path
     full of pictures nobody chose."""
     run = project(tmp_path, {"hero": ["a"]})
     drain(steps.step_asset_gate(run))
-    with pytest.raises(ValueError, match="no file has been posted"):
+    with pytest.raises(ValueError, match="no file has been put"):
         steps.record_asset_decisions(run, {"hero-1": "upload"})
 
     steps.record_upload(run, "hero-1", "shot.png", png())

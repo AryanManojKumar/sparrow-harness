@@ -50,7 +50,8 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
-from sparrow.providers import (AZURE_APIM_DEFAULT_BASE, CACHE_READ_RATE, MODELS, PRICES, Tier,
+from sparrow import telemetry
+from sparrow.providers import (CACHE_READ_RATE, MODELS, PRICES, Tier,
                                azure_headers)
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
@@ -153,7 +154,9 @@ def upstream() -> Upstream:
     model = MODELS[name][Tier.TOP]
     if name == "azure":
         key = os.environ.get("AZURE_APIM_KEY")
-        base = os.environ.get("AZURE_APIM_BASE_URL", AZURE_APIM_DEFAULT_BASE)
+        base = os.environ.get("AZURE_APIM_BASE_URL", "").strip()
+        if not base:
+            raise HTTPException(503, "AZURE_APIM_BASE_URL is not set")
         headers = azure_headers(key or "")
     elif name == "openai":
         key = os.environ.get("OPENAI_API_KEY")
@@ -480,8 +483,11 @@ def _tool(caps: str) -> dict | None:
             "Generate an image" + (" or a short video clip" if "video" in kinds else "")
             + " for the website and save it in public/assets/. Write the prompt like an "
             "art director — subject, composition, light, palette — matched to the imagery "
-            "treatment in AGENTS.md. Images take under a minute; video several minutes, so "
-            "generate only what the page will use. Returns the src to put in the code."
+            "treatment in AGENTS.md. Returns at once with the src, reserved as a placeholder "
+            "of the final size; the real file replaces it in the background (an image in "
+            "about a minute, a video in several) with no rebuild. Call it for every asset "
+            "the change needs, one after another, then keep working — never wait for one. "
+            "Generate only what the page will use."
         ),
         "inputSchema": {
             "type": "object",
@@ -514,9 +520,89 @@ def _ext(data: bytes) -> str:
     return "png"
 
 
-def generate_asset(pid: str, caps: str, args: dict) -> tuple[str, bool]:
-    """Run one generate_asset call. Returns (text for the agent, is_error)."""
+# Generation runs here, off the agent's turn. The tool used to answer only once
+# the file existed — under a minute per image, minutes per video — and the
+# agent sat idle the whole time: 3.4 minutes on one hero video, and six images
+# made strictly one after another on a studio turn. Now a call reserves its
+# file and answers at once; the agent builds around a placeholder of the final
+# size while this pool makes the real thing.
+_GEN_POOL = None
+_GEN_LOCK = threading.Lock()
+
+# Pixel sizes of the placeholder, per shape. The real image replaces it at the
+# same src, so the layout the agent builds against is the one that ships.
+_PLACEHOLDER_PX = {"wide": (1536, 1024), "square": (1024, 1024), "tall": (1024, 1536)}
+# Not a playable video — a reserved name. The <video> shows its poster until
+# the real file lands at the same src.
+_VIDEO_PLACEHOLDER = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"
+
+
+def _pool():
+    global _GEN_POOL
+    with _GEN_LOCK:
+        if _GEN_POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _GEN_POOL = ThreadPoolExecutor(
+                max_workers=int(os.environ.get("SPARROW_ASSET_WORKERS", "4")),
+                thread_name_prefix="asset")
+        return _GEN_POOL
+
+
+def _placeholder(kind: str, shape: str) -> bytes:
+    if kind == "video":
+        return _VIDEO_PLACEHOLDER
+    import io
+
+    from PIL import Image
+    buf = io.BytesIO()
+    # One flat colour: what the office's own stand-in check recognises
+    # (`agent_build._still_stand_in`), so a slot still waiting is never
+    # mistaken for a finished image.
+    Image.new("RGB", _PLACEHOLDER_PX.get(shape, (1536, 1024)), (214, 214, 214)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _as_png(data: bytes) -> bytes:
+    """The reserved name ends in .png; keep the bytes honest to it."""
+    if _ext(data) == "png":
+        return data
+    import io
+
+    from PIL import Image
+    with Image.open(io.BytesIO(data)) as im:
+        buf = io.BytesIO()
+        im.convert("RGB").save(buf, "PNG")
+        return buf.getvalue()
+
+
+def _finish_asset(pid: str, kind: str, prompt: str, shape: str, name: str) -> None:
+    """Make the real asset and put it where the placeholder is. A failure leaves
+    the placeholder: the page still builds, and the owner sees a flat slot
+    instead of a broken one."""
     from sparrow import eleven
+    from sparrow.workshop.client import Workshop
+    try:
+        data = (eleven.generate(prompt, shape=shape) if kind == "image"
+                else eleven.motion(prompt, shape=shape))
+        if kind == "image":
+            data = _as_png(data)
+        Workshop().put_asset(pid, name, data, replace=True)
+        telemetry.emit(telemetry.Event(time.time(), "image", f"{name} ready ({len(data) // 1024} KB)",
+                                       project=pid),
+                       console=f"  asset     {pid}/{name} ready, {len(data) // 1024} KB")
+    except Exception as e:  # noqa: BLE001 — a background job has no caller to raise to
+        telemetry.emit(telemetry.Event(time.time(), "error",
+                                       f"{name} could not be generated: {type(e).__name__}: {e}"[:400],
+                                       project=pid),
+                       console=f"  asset     {pid}/{name} FAILED: {type(e).__name__}: {str(e)[:200]}")
+
+
+def generate_asset(pid: str, caps: str, args: dict, wait: bool = False) -> tuple[str, bool]:
+    """Run one generate_asset call. Returns (text for the agent, is_error).
+
+    Reserves the file with a placeholder of the final size, answers at once,
+    and generates in the background (`wait=True` runs it inline — tests).
+    """
     from sparrow.workshop.client import Workshop, WorkshopError
 
     kind = str(args.get("kind", ""))
@@ -534,17 +620,27 @@ def generate_asset(pid: str, caps: str, args: dict) -> tuple[str, bool]:
     stem = re.sub(r"[^a-z0-9-]+", "-", str(args.get("filename", "")).lower()).strip("-")[:50]
     stem = stem or f"{kind}-{int(time.time())}"
     try:
-        data = (eleven.generate(prompt[:2000], shape=shape) if kind == "image"
-                else eleven.motion(prompt[:2000], shape=shape))
-    except Exception as e:  # provider refusal, unapproved model, timeout
-        return f"The {kind} could not be generated: {str(e)[:400]}", True
-    try:
-        saved = Workshop().put_asset(pid, f"{stem}.{_ext(data)}", data)
+        # Reserved now; the workshop picks a free name if this one is taken.
+        saved = Workshop().put_asset(pid, f"{stem}.{'png' if kind == 'image' else 'mp4'}",
+                                     _placeholder(kind, shape))
     except WorkshopError as e:
-        return f"The {kind} was generated but could not be saved: {e.detail}", True
-    return (f"Saved {saved['path']} ({len(data) // 1024} KB). Use src=\"{saved['src']}\" — "
-            f"the base path is required. It is generated: illustrative, never the owner's "
-            f"real product, people or customers."), False
+        return f"The {kind} could not be reserved: {e.detail}", True
+    name = saved["path"].rsplit("/", 1)[-1]
+    job = (pid, kind, prompt[:2000], shape, name)
+    if wait:
+        _finish_asset(*job)
+    else:
+        _pool().submit(_finish_asset, *job)
+    how_long = "about a minute" if kind == "image" else "several minutes"
+    usage = ("Put it in the page now with a poster image of the same scene "
+             "(`<video poster=…>`), muted, looping, playsInline, autoPlay."
+             if kind == "video" else "Put it in the page now.")
+    return (f"Reserved {saved['path']}. Use src=\"{saved['src']}\" — the base path is "
+            f"required. It exists already as a flat placeholder of the final size and the "
+            f"real {kind} replaces it at the same src in {how_long}, with no rebuild. "
+            f"{usage} Do not wait for it and do not call generate_asset again for it — "
+            f"carry on with the rest of the change. It is generated: illustrative, never "
+            f"the owner's real product, people or customers."), False
 
 
 def _rpc_result(rid, result) -> dict:

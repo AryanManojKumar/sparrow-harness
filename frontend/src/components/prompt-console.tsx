@@ -48,10 +48,7 @@ export function PromptConsole() {
   const [isStarting, setIsStarting] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  // Set right before a suggestion writes `value` programmatically, so the
-  // effect below skips the /suggest call that text change would otherwise
-  // trigger — the text just came from the API, asking it again is wasted.
-  const skipFetchRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // URLs the user explicitly removed. Without this, a URL still sitting in
   // the prompt text gets re-added by the extractor on the very next
   // keystroke, so the remove button appears not to work.
@@ -60,19 +57,33 @@ export function PromptConsole() {
   // setSelectionRange against the pre-update DOM would land on stale text.
   const pendingSelectRef = useRef<[number, number] | null>(null);
 
-  useEffect(() => {
+  // Nothing may outlive the page: a completion landing after navigation
+  // would set state on an unmounted console.
+  useEffect(
+    () => () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      abortRef.current?.abort();
+    },
+    []
+  );
+
+  function cancelSuggest() {
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = null;
     abortRef.current?.abort();
+    abortRef.current = null;
+  }
 
-    if (skipFetchRef.current) {
-      skipFetchRef.current = false;
-      setSuggestions([]);
-      setActiveIndex(-1);
-      setIsDebouncing(false);
-      return;
-    }
-
-    if (value.trim().length < MIN_CHARS) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- known debt, AGENTS.md › Known gaps
+  /**
+   * Debounced in the change handler, not in an effect on `value`. The effect
+   * set up to five more states after every keystroke's render; input faster
+   * than a render (a burst of input events in one task — a scripted
+   * 300-character prompt) nested those updates past React's limit and threw
+   * "Maximum update depth exceeded". Here a keystroke is one batched render.
+   */
+  function scheduleSuggest(text: string) {
+    cancelSuggest();
+    if (text.trim().length < MIN_CHARS) {
       setSuggestions([]);
       setHint(null);
       setActiveIndex(-1);
@@ -80,19 +91,17 @@ export function PromptConsole() {
       setIsDebouncing(false);
       return;
     }
-
     // Pending the moment a keystroke qualifies, not just once the request is
     // in flight — Send gates on this too, so it can't fire mid-debounce and
     // beat the completion that was supposedly about to load.
     setIsDebouncing(true);
-
     const controller = new AbortController();
     abortRef.current = controller;
-
-    const timer = setTimeout(() => {
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
       setIsDebouncing(false);
       setIsSuggesting(true);
-      suggest(value, controller.signal)
+      suggest(text, controller.signal)
         .then((res) => {
           setSuggestions(res.suggestions);
           setHint(res.suggestions.length > 0 ? res.hint : null);
@@ -102,14 +111,12 @@ export function PromptConsole() {
           // Aborted by a newer keystroke, or the request failed — either way
           // autocomplete is an accelerator, not a step. Fail silently.
         })
-        .finally(() => setIsSuggesting(false));
+        .finally(() => {
+          // A newer keystroke owns the spinner now.
+          if (abortRef.current === controller) setIsSuggesting(false);
+        });
     }, DEBOUNCE_MS);
-
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [value]);
+  }
 
   // Applies a selection queued by acceptSuggestion / Tab, once the new value
   // is actually in the DOM.
@@ -136,6 +143,7 @@ export function PromptConsole() {
 
   function handleChange(next: string) {
     setValue(next);
+    scheduleSuggest(next);
     if (next.length > 0 && !hasTyped) setHasTyped(true);
     absorbUrls(next);
   }
@@ -158,7 +166,11 @@ export function PromptConsole() {
   }
 
   function acceptSuggestion(s: Suggestion) {
-    skipFetchRef.current = true;
+    // The text comes from the API; asking it again about its own answer
+    // would be a wasted call.
+    cancelSuggest();
+    setIsDebouncing(false);
+    setIsSuggesting(false);
     // Every suggestion is a complete, independent elaboration of the idea
     // (the backend always returns a full restated prompt, never a bare
     // continuation) — so accepting one replaces the draft outright. Trying

@@ -184,6 +184,11 @@ def render(bb: Blackboard, content: dict, preview_base: str,
             "- New imagery comes from the `generate_asset` tool, which saves into "
             "`public/assets/` and returns the exact `src`. Never reference a file that "
             "does not exist, and never replace the owner's own images with generated ones.",
+            "- `generate_asset` answers at once: the `src` it returns is a flat "
+            "placeholder of the final size until the real image or video lands there "
+            "in the background. Ask for every asset the change needs first, put each "
+            "`src` in the page, and carry on — never wait for one, never ask again for "
+            "the same slot. A video gets a `poster` of the same scene.",
             "- Dependencies are fixed; adding a package fails the build. Available: "
             "React, `motion`, `lucide-react`, `radix-ui`, and the shadcn components "
             "in `src/components/ui/`.",
@@ -198,6 +203,11 @@ def render(bb: Blackboard, content: dict, preview_base: str,
             "",
             "- Change what was asked and nothing else. Read a section's file before "
             "editing it.",
+            "- Every tool call is a full round trip, and the whole conversation is sent "
+            "again each time. So batch: make all the changes one file needs in ONE "
+            "edit (one `old_string` spanning the block), or `write` the file whole when "
+            "the changes are spread through it. Never a run of one-line edits to the "
+            "same file — eighteen of them took four minutes on one turn.",
             "- Finish with two or three plain sentences an owner would understand: what "
             "changed and where to look. No file names, no code, no jargon.",
             ""]

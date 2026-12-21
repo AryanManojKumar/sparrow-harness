@@ -32,7 +32,11 @@ const args = new Set(process.argv.slice(2));
 const QUICK = args.has("--quick");
 const PORT = Number(process.env.PERF_PORT || 3100);
 const PROJECT = process.env.PERF_PROJECT || "tabby-hours";
-const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+// The office the measured console talks to. Sign-in is switched off for the
+// run (SPARROW_AUTH=off, both here and on that office): with it on, every
+// page is a redirect to the Auth0 login and Lighthouse measured the redirect.
+// Run against a local office started with SPARROW_AUTH=off — never a shared one.
+const API = process.env.SPARROW_API_URL || "http://localhost:8000";
 const BASE = `http://localhost:${PORT}`;
 
 const MIN_SCORE = 98;
@@ -56,8 +60,13 @@ const PAGES = [
 const failures = [];
 const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
 
+// On Windows the .bin entries are `.cmd` shims, which Node spawns only
+// through a shell — without it `next build` "exited null" before running.
+const windows = process.platform === "win32";
+const NEXT = windows ? "node_modules\\.bin\\next.cmd" : "./node_modules/.bin/next";
+
 function run(cmd, argv, opts = {}) {
-  const r = spawnSync(cmd, argv, { stdio: "inherit", ...opts });
+  const r = spawnSync(cmd, argv, { stdio: "inherit", shell: windows, ...opts });
   if (r.status !== 0) throw new Error(`${cmd} ${argv.join(" ")} exited ${r.status}`);
 }
 
@@ -96,15 +105,16 @@ function lighthouse(url, desktop, out) {
   const argv = [
     "-y",
     "lighthouse@12",
-    url,
+    // Quoted for the Windows shell: the /build URL's `&` would end the command.
+    windows ? `"${url}"` : url,
     "--only-categories=performance",
     "--quiet",
     "--chrome-flags=--headless=new",
     "--output=json",
-    `--output-path=${out}`,
+    windows ? `--output-path="${out}"` : `--output-path=${out}`,
   ];
   if (desktop) argv.push("--preset=desktop");
-  const r = spawnSync("npx", argv, { stdio: ["ignore", "ignore", "pipe"] });
+  const r = spawnSync("npx", argv, { stdio: ["ignore", "ignore", "pipe"], shell: windows });
   if (r.status !== 0) throw new Error(`lighthouse failed on ${url}: ${r.stderr}`);
   const a = JSON.parse(readFileSync(out, "utf8"));
   return {
@@ -116,24 +126,32 @@ function lighthouse(url, desktop, out) {
 }
 
 async function main() {
-  if (!args.has("--no-build")) run("./node_modules/.bin/next", ["build"]);
+  if (!args.has("--no-build")) run(NEXT, ["build"]);
 
   try {
-    await fetch(`${API}/projects/${PROJECT}`).then((r) => {
+    await fetch(`${API}/v1/projects/${PROJECT}`).then((r) => {
       if (!r.ok) throw new Error(String(r.status));
     });
   } catch (e) {
     console.error(
-      `\n/build needs the office API at ${API} with project "${PROJECT}" (${e.message}).`
+      `\n/build needs a local office at ${API}, started with SPARROW_AUTH=off, ` +
+        `with project "${PROJECT}" (${e.message}).`
     );
     console.error("Start the backend (RUNNING.md) or set PERF_PROJECT to a project you have.\n");
     process.exit(2);
   }
 
-  const server = spawn("./node_modules/.bin/next", ["start", "-p", String(PORT)], {
+  const server = spawn(NEXT, ["start", "-p", String(PORT)], {
     stdio: "ignore",
+    shell: windows,
+    env: { ...process.env, SPARROW_AUTH: "off", SPARROW_API_URL: API },
   });
-  const stop = () => server.kill();
+  // Through a shell, kill() ends only the shell; the server under it would
+  // outlive the run and hold the port. taskkill /T takes the whole tree.
+  const stop = () =>
+    windows
+      ? spawnSync("taskkill", ["/pid", String(server.pid), "/T", "/F"], { stdio: "ignore" })
+      : server.kill();
   process.on("exit", stop);
   try {
     await waitFor(BASE);

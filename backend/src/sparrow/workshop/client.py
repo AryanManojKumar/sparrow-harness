@@ -72,10 +72,19 @@ class Workshop:
             return self._check(c.put(f"/projects/{pid}/dossier", content=text.encode(),
                                      headers={"content-type": "text/markdown"})).json()
 
-    def preview(self, pid: str, path: str) -> httpx.Response:
-        """One file of the built export, as the workshop serves it (status kept)."""
+    def preview(self, pid: str, path: str, range_: str | None = None) -> httpx.Response:
+        """One file of the built export, as the workshop serves it (status kept).
+
+        `range_` is the browser's Range header, passed through. A <video> reads
+        an MP4 in pieces — often its index at the END of the file first — and
+        the workshop's FileResponse answers 206 with just that piece. Dropping
+        the header made every request a full 200 from byte 0, which Chrome
+        rejects ("FFmpegDemuxer: data source error"): generated videos never
+        played in the preview, and every one re-sent the whole file.
+        """
         with self._client() as c:
-            return c.get(f"/projects/{pid}/preview/{path}")
+            return c.get(f"/projects/{pid}/preview/{path}",
+                         headers={"Range": range_} if range_ else None)
 
     def pull(self, pid: str) -> bytes:
         with self._client(300) as c:

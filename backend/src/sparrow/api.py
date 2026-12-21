@@ -4,51 +4,77 @@ Thin on purpose. Every endpoint either reads the blackboard or advances the run;
 no logic lives here that is not about HTTP.
 
 The shape follows from the three gates. A run is not a request/response — it takes
-minutes and stops twice for a human — so the frontend starts it, streams progress,
-and answers gates. Progress arrives over SSE because that is the smallest thing
-that works in a browser without a socket.
+minutes and stops twice for a human — so the frontend starts a run, streams its
+progress, and answers gates. Progress arrives over SSE because that is the
+smallest thing that works in a browser without a socket.
 
-    POST   /projects                      create from a brief + reference urls
-    GET    /projects                      list
-    GET    /projects/{id}                 blackboard + current stage
-    POST   /projects/{id}/advance         run until the next gate (SSE stream)
-    GET    /projects/{id}/gate            what is being asked, and the options
-    POST   /projects/{id}/gate            answer it
-    GET    /projects/{id}/directions      the design proposals at gate 2
-    GET    /projects/{id}/assets          the per-image plan at the asset gate
-    POST   /projects/{id}/assets/{aid}    upload the user's own image (multipart)
-    GET    /projects/{id}/preview/*       the built site, served statically
-    GET    /projects/{id}/shots/{name}    captures
-    POST   /projects/{id}/studio/turns    edit the finished site (SSE stream)
-    GET    /projects/{id}/studio/checkpoints   its edit history
-    GET    /projects/{id}/studio/suggestions   what the owner might do next (chips)
-    POST   /projects/{id}/studio/undo     undo the latest edit
-    POST   /projects/{id}/studio/restore/{cid}  go back to any earlier version
-    GET    /projects/{id}/studio/pages    the site's pages, for the preview
+Resources, not verbs: every route is a noun under `/v1`, and the HTTP method says
+what happens to it. Errors are RFC 9457 problem details everywhere —
+`{type, title, status, detail}` — and `detail` is always a string, so a client
+has one place to read the reason from.
+
+    POST   /v1/suggestions                    autocomplete a half-typed prompt
+    POST   /v1/briefs                         one sentence -> a draft brief (not stored)
+    POST   /v1/projects                       create from a brief + reference urls (201)
+    GET    /v1/projects?limit=&cursor=        list, newest first, one page at a time
+    GET    /v1/projects/{id}                  blackboard + current stage
+    PATCH  /v1/projects/{id}/brief            correct the brief after gate 1
+    POST   /v1/projects/{id}/runs             run until the next gate (202 + Location)
+    GET    /v1/projects/{id}/runs/{rid}       one run: running or finished
+    GET    /v1/projects/{id}/runs/{rid}/events  its events: replay, then live (SSE)
+    DELETE /v1/projects/{id}/runs/{rid}       stop it (`current` = whatever is running)
+    GET    /v1/projects/{id}/gate             what is being asked, and the options
+    POST   /v1/projects/{id}/gate/answers     answer it
+    POST   /v1/projects/{id}/rebuilds         reset named sections/assets for re-making
+    PUT    /v1/projects/{id}/preview          re-bind a drifted export to its path
+    GET    /v1/projects/{id}/directions       the design proposals at gate 2
+    GET    /v1/projects/{id}/assets           the per-image plan at the asset gate
+    PUT    /v1/projects/{id}/assets/{aid}     the user's own image for one slot (multipart)
+    POST   /v1/projects/{id}/images           another of the user's images (201)
+    GET    /v1/projects/{id}/files|specimens|shots|thumb|logs   artifacts
+    POST   /v1/projects/{id}/studio/turns     edit the finished site (SSE stream)
+    GET    /v1/projects/{id}/studio/checkpoints   its edit history
+    POST   /v1/projects/{id}/studio/restores  go back to a version (`previous` = undo)
+    GET    /v1/projects/{id}/studio/suggestions | pages | followups
+
+Not versioned, on purpose:
+
+    GET    /projects/{id}/preview/*           the built site. Its path is compiled
+                                              into every export as `basePath`, so
+                                              moving it would break every built site.
+    GET    /health, /docs, /redoc, /openapi.json
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
+import shutil
 import subprocess
 import re
 import threading
 import time
+import uuid
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi import (APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request,
+                     UploadFile)
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, Response,
+                               StreamingResponse)
 from fastapi.staticfiles import StaticFiles
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from sparrow import gateway, telemetry
+from sparrow import auth, gateway, limits, telemetry
 from sparrow.blackboard.schema import Blackboard, BuildStatus, Brief, Constraint
 from sparrow.orchestrator import Run, Stage
 from sparrow import steps
@@ -73,9 +99,16 @@ load_dotenv(ROOT / "backend" / ".env")
 # which reads as "swagger is broken" rather than "a script did not load".
 STATIC = Path(__file__).parent / "static"
 
+# The interactive docs describe every route, including the paid ones — a map
+# worth not handing to the internet. Off unless asked for, and on by default in
+# local development (SPARROW_AUTH=off), where they are the main way to poke it.
+DOCS = (os.environ.get("SPARROW_DOCS", "").strip().lower() in {"1", "true", "on"}
+        or auth.auth_disabled())
+
 app = FastAPI(
     docs_url=None,
     redoc_url=None,
+    openapi_url="/openapi.json" if DOCS else None,
     title="sparrow",
     version="0.1.0",
     description=(
@@ -95,14 +128,119 @@ app = FastAPI(
          "The front of the funnel. Nothing is generated until a brief exists."},
         {"name": "projects", "description": "Create and read."},
         {"name": "run", "description":
-         "Drive the pipeline and answer gates. `/advance` streams SSE — use curl -N "
+         "Drive the pipeline and answer gates. `POST …/runs` starts one and "
+         "returns its URL; `GET …/runs/{rid}/events` streams SSE — use curl -N "
          "or EventSource, not the Try-it-out panel, which buffers."},
         {"name": "artifacts", "description": "The built site and its captures."},
     ],
 )
-app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
-)
+# No CORS middleware, deliberately. It used to allow every origin, which let any
+# web page a user visited drive this API from their browser. The browser now
+# never calls the office at all: it calls the console's own origin, and the
+# console's server forwards to the office on 127.0.0.1 with the user's token.
+# A cross-origin request therefore has nothing legitimate to do here.
+
+# Requests that spend money although they are GETs: they write suggestions with
+# a model call. Everything that is not GET/HEAD spends or changes something.
+_SPENDING_GETS = ("/studio/suggestions",)
+
+
+# The console's server is the office's only legitimate caller, and to the
+# office every request it forwards comes from 127.0.0.1 — so per-IP limits
+# would put every visitor in one bucket. The console names the real visitor
+# in this header (from Cloudflare's CF-Connecting-IP, or X-Forwarded-For).
+# It is believed only from a loopback peer: anyone else reaching the office
+# directly could write any address they liked into it.
+CLIENT_IP_HEADER = "x-sparrow-client-ip"
+_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+def _client_ip(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    if peer in _LOOPBACK:
+        forwarded = request.headers.get(CLIENT_IP_HEADER, "").strip()
+        if forwarded:
+            return forwarded[:64]
+    return peer
+
+
+def _ip_limit(request: Request) -> None:
+    """Layer 1 of `limits`, deliberately BEFORE the token is checked: a flood
+    of junk tokens should cost a counter, not a signature verification each."""
+    limits.check_ip(_client_ip(request))
+
+
+def _guard(request: Request, user: auth.User = Depends(auth.current_user)) -> auth.User:
+    """Every /v1 route and the preview pass through here, once per request.
+
+    1. Who: `auth.current_user` checks the bearer token (401 without one).
+    2. May they spend: anything that writes or calls a model needs the
+       `build:sites` permission (403). A viewer can look at what they may see.
+    3. Which project: a project the user may not read answers 404 — the same
+       404 as one that does not exist, so ids cannot be probed. One they may
+       read but do not own (a shared showcase) can be looked at, not changed.
+
+    The project check lives here rather than in each handler so that a route
+    added later is covered without anyone remembering to add it. So does the
+    per-user request budget (`limits.check_user`), counted before anything is
+    decided so that probing and refused requests use it up too.
+    """
+    request.state.user = user
+    limits.check_user(user.sub, request.method, request.url.path)
+    writes = (request.method not in ("GET", "HEAD")
+              or request.url.path.endswith(_SPENDING_GETS))
+    if writes and not user.can_build:
+        raise HTTPException(403, "this account can look but not build — the project "
+                                 f"owner has to grant it the {auth.BUILD} permission")
+    pid = request.path_params.get("pid")
+    if pid is None:
+        return user
+    d = PROJECTS / pid
+    if (not auth.PID.fullmatch(pid) or not (d / "blackboard.json").is_file()
+            or not auth.may_read(user, d)):
+        raise HTTPException(404, f"no project {pid!r}")
+    if writes and not auth.is_owner(user, d):
+        raise HTTPException(403, "only the project's owner can change it")
+    return user
+
+
+# Every API route hangs off this. `app.include_router(v1)` is the last line of
+# the module: FastAPI copies a router's routes when it is included, so a route
+# declared after the include would silently not exist.
+V1 = "/v1"
+# Order matters: FastAPI resolves these in sequence, so the IP check runs
+# before `_guard` reaches for the token.
+v1 = APIRouter(prefix=V1, dependencies=[Depends(_ip_limit), Depends(_guard)])
+
+
+def _problem(status: int, detail: str, headers: dict[str, str] | None = None,
+             **extra: Any) -> JSONResponse:
+    """RFC 9457 problem details. `detail` is always a string: the console turns
+    it into the message it shows, in one place, and a list or dict there would
+    render as `[object Object]`."""
+    try:
+        title = HTTPStatus(status).phrase
+    except ValueError:
+        title = "Error"
+    return JSONResponse(
+        {"type": "about:blank", "title": title, "status": status,
+         "detail": detail, **extra},
+        status_code=status, media_type="application/problem+json", headers=headers)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_problem(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    # Starlette's own 404 (no such route) and 405 land here too, so a client
+    # never has to parse two error shapes.
+    return _problem(exc.status_code, str(exc.detail), getattr(exc, "headers", None))
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_problem(request: Request, exc: RequestValidationError) -> JSONResponse:
+    errors = jsonable_encoder(exc.errors())
+    detail = "; ".join(f"{'.'.join(str(p) for p in e.get('loc', ()))}: {e.get('msg', '')}"
+                       for e in errors) or "the request does not match the schema"
+    return _problem(422, detail, errors=errors)
 
 # Big enough for a 4K dashboard screenshot, small enough that a mistyped upload
 # does not fill the disk. The image model resizes to 1536x1024 anyway.
@@ -139,8 +277,21 @@ class _Live:
     feed as one that started it.
     """
 
-    def __init__(self, pid: str, run: Run) -> None:
+    def __init__(self, pid: str, run: Run, user: str = auth.LOCAL.sub,
+                 budget_left: float | None = None) -> None:
         self.pid = pid
+        # Who started it, for the parallel-run limit, and how many dollars of
+        # their daily cap were left then. None: no cap.
+        self.user = user
+        self.budget_left = budget_left
+        self.spent_at_start = run.spent
+        self._over_budget_flagged = False
+        # A run is a resource with its own URL. The id is what lets a client
+        # start a run and then read ITS events, rather than "whatever is
+        # running now" — which, for a leg that reaches its gate in
+        # milliseconds, is already nothing by the time the GET arrives.
+        self.id = "run_" + uuid.uuid4().hex[:12]
+        self.started_at = time.time()
         self.history: list[dict[str, Any]] = []
         self.subs: list[queue.Queue] = []
         self.done = False
@@ -156,6 +307,7 @@ class _Live:
     def start(self) -> "_Live":
         _ADVANCING.add(self.pid)
         _LIVE[self.pid] = self
+        _LATEST[self.pid] = self
         self.thread.start()
         threading.Thread(target=self._watch, name=f"watch:{self.pid}",
                          daemon=True).start()
@@ -184,7 +336,7 @@ class _Live:
             self._publish({"stage": self.run.stage.value, "kind": "failed",
                            "message": f"no progress for {silent / 60:.0f} min — the run "
                                       "was released; advance again to retry this stage",
-                           "cost": 0, "data": {}, "spent": round(self.run.spent, 4)})
+                           "cost": 0, "data": {}, "spent": _real_spend(self.pid)["total"]})
             self._finish()
             return
 
@@ -201,16 +353,35 @@ class _Live:
             _LIVE.pop(self.pid, None)
             _ADVANCING.discard(self.pid)
 
+    def _check_budget(self, run: Run) -> None:
+        """Stop a run that has spent the rest of its owner's daily cap.
+
+        The cap is checked before a run starts, but one run costs $8–13, so a
+        user at $10 of $15 could start one and end the day at $23. This is the
+        same cooperative stop as DELETE …/runs: it lands at the run's next
+        event, never halfway through a write, and the stage resumes tomorrow.
+        """
+        if self.budget_left is None or self._over_budget_flagged:
+            return
+        if run.spent - self.spent_at_start >= self.budget_left:
+            self._over_budget_flagged = True
+            run.stop_requested = True
+            self._publish({"stage": run.stage.value, "kind": "progress",
+                           "message": "daily spending limit reached — stopping at the "
+                                      "next step; the run can resume when the limit frees up",
+                           "cost": 0, "data": {}, "spent": _real_spend(self.pid)["total"]})
+
     def _drive(self, run: Run) -> None:
         try:
             for ev in run.advance():
                 self._publish({"stage": ev.stage.value, "kind": ev.kind,
                                "message": ev.message, "cost": ev.cost,
-                               "data": ev.data, "spent": round(run.spent, 4)})
+                               "data": ev.data, "spent": _real_spend(self.pid)["total"]})
+                self._check_budget(run)
         except Exception as e:  # advance() catches stage errors; this is the rest
             self._publish({"stage": run.stage.value, "kind": "failed",
                            "message": f"{type(e).__name__}: {e}", "cost": 0,
-                           "data": {}, "spent": round(run.spent, 4)})
+                           "data": {}, "spent": _real_spend(self.pid)["total"]})
         finally:
             self._finish()
 
@@ -238,6 +409,86 @@ class _Live:
 
 
 _LIVE: dict[str, _Live] = {}
+
+# The most recent run per project, finished or not. `_LIVE` forgets a run the
+# moment it ends; this keeps its history until the next run replaces it, so
+# `GET …/runs/{rid}/events` can replay a leg that finished before the client
+# subscribed. One per project: a run's history is a few hundred small events,
+# and older ones are in the project's log (`GET …/logs`).
+_LATEST: dict[str, _Live] = {}
+
+
+def _run_view(live: _Live) -> dict[str, Any]:
+    base = f"{V1}/projects/{live.pid}/runs/{live.id}"
+    return {"id": live.id, "project_id": live.pid,
+            "status": "finished" if live.done else "running",
+            "started_at": live.started_at, "events": len(live.history),
+            "stage": live.run.stage.value,
+            "links": {"self": base, "events": f"{base}/events"}}
+
+
+def _owned_dirs(user: auth.User) -> list[Path]:
+    return [f.parent for f in PROJECTS.glob("*/blackboard.json")
+            if auth.PID.fullmatch(f.parent.name) and auth.is_owner(user, f.parent)]
+
+
+_SPEND_CACHE: dict[str, tuple[tuple, dict[str, float]]] = {}
+
+
+def _real_spend(pid: str) -> dict[str, float]:
+    """What a project has really cost: the pipeline's calls from its run log,
+    plus every agent call from the gateway's usage log.
+
+    The console used to show `run.spent`, which carries a summary of the agent
+    calls made during a build and nothing of studio turns: one real site showed
+    $24 against the $33 actually billed, and every dollar missing was the
+    agent's. Cached on both files' size and mtime, because the live run asks
+    after every event.
+    """
+    d = PROJECTS / pid
+    files = (d / "logs" / "run.jsonl", gateway.USAGE_LOG)
+    key = tuple((f.stat().st_size, f.stat().st_mtime_ns) if f.is_file() else None
+                for f in files)
+    hit = _SPEND_CACHE.get(pid)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    pipeline = limits.spent_since([d], 0.0)
+    agent = limits.gateway_spent_since(gateway.USAGE_LOG, {pid}, 0.0)
+    out = {"total": round(pipeline + agent, 4), "pipeline": round(pipeline, 4),
+           "agent": round(agent, 4)}
+    _SPEND_CACHE[pid] = (key, out)
+    return out
+
+
+def _check_money(user: auth.User) -> float | None:
+    """Refuse new paid work past the user's daily cap (429), and return how
+    many dollars are left — or None when there is no cap."""
+    cap = limits.daily_cap()
+    if not cap:
+        return None
+    dirs = _owned_dirs(user)
+    since = time.time() - limits.DAY
+    # Pipeline calls are in the run logs; the studio agent's are only in the
+    # gateway's usage log. Both, or the cap misses most of an agent's spend.
+    spent = (limits.spent_since(dirs, since)
+             + limits.gateway_spent_since(gateway.USAGE_LOG, {d.name for d in dirs}, since))
+    limits.check_spend(spent)
+    return cap - spent
+
+
+def _find_run(pid: str, rid: str) -> _Live | None:
+    """`current` is whatever is running now; an id is that run, running or
+    finished, while it is still the project's latest."""
+    if rid == "current":
+        return _LIVE.get(pid)
+    latest = _LATEST.get(pid)
+    return latest if latest is not None and latest.id == rid else None
+
+
+def _sse_response(body) -> StreamingResponse:
+    return StreamingResponse(body, media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache",
+                                      "X-Accel-Buffering": "no"})
 
 
 def _sse(live: _Live):
@@ -282,7 +533,11 @@ class InterviewRequest(BaseModel):
 
 
 class CreateProject(BaseModel):
-    project_id: str
+    # Becomes a directory name, so it is held to the same rule as every other
+    # project id. Unchecked, `../anything` created directories outside
+    # `projects/` — the console's slugify never sends one, but the API is the
+    # authority, not the client.
+    project_id: str = Field(pattern=auth.PID.pattern)
     # Carried from /interview. Without it every builder invents its own name and
     # the page ships with a different product in the nav than in the footer —
     # observed as LedgerRoute vs Railform on one page. The Brief field existed;
@@ -445,7 +700,18 @@ async def log_requests(request, call_next):
     import time as _t
 
     parts = request.url.path.strip("/").split("/")
+    if parts and parts[0] == V1.strip("/"):
+        parts = parts[1:]           # /v1/projects/{id}/… and /projects/{id}/preview alike
     project = parts[1] if len(parts) > 1 and parts[0] == "projects" else None
+    # The id names the log FILE (`projects/<id>/logs/run.jsonl`), and this runs
+    # before any sign-in check. Unchecked, `/v1/projects/../x` appended to
+    # `logs/run.jsonl` outside `projects/`, and any made-up id created a
+    # directory for itself — for anyone, signed in or not. Only an id that is
+    # a plain name AND an existing project gets its own log; the rest go to
+    # the shared one.
+    if project is not None and not (auth.PID.fullmatch(project)
+                                    and (PROJECTS / project / "blackboard.json").is_file()):
+        project = None
     t0 = _t.perf_counter()
     with telemetry.trace(project or "_api"):
         try:
@@ -453,10 +719,15 @@ async def log_requests(request, call_next):
         except Exception as e:
             telemetry.log_error(f"{request.method} {request.url.path}", e)
             raise
+        # Who made the request, set by `_guard` once the token checked out —
+        # so a stolen session shows up in the log as requests under one user
+        # id that the owner does not recognise, and can be revoked.
+        user = getattr(request.state, "user", None)
         telemetry.log_http(
             request.method, request.url.path, response.status_code,
             int((_t.perf_counter() - t0) * 1000),
             query=str(request.url.query) or None,
+            user=user.sub if user is not None else None,
         )
         return response
 
@@ -466,6 +737,8 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 @app.get("/docs", include_in_schema=False)
 def swagger() -> Any:
+    if not DOCS:
+        raise HTTPException(404, "Not Found")
     return get_swagger_ui_html(
         openapi_url="/openapi.json", title="sparrow — API",
         swagger_js_url="/static/swagger-ui-bundle.js",
@@ -476,6 +749,8 @@ def swagger() -> Any:
 
 @app.get("/redoc", include_in_schema=False)
 def redoc() -> Any:
+    if not DOCS:
+        raise HTTPException(404, "Not Found")
     return get_redoc_html(
         openapi_url="/openapi.json", title="sparrow — API",
         redoc_js_url="/static/redoc.standalone.js",
@@ -483,7 +758,7 @@ def redoc() -> Any:
     )
 
 
-@app.post("/suggest", tags=["elicitation"], summary="Autocomplete a half-typed prompt")
+@v1.post("/suggestions", tags=["elicitation"], summary="Autocomplete a half-typed prompt")
 def suggest(body: SuggestRequest) -> dict[str, Any]:
     """Autocomplete for the prompt box.
 
@@ -501,13 +776,16 @@ def suggest(body: SuggestRequest) -> dict[str, Any]:
     return Interviewer().suggest(body.q, body.limit)
 
 
-@app.post("/interview", tags=["elicitation"], summary="Turn one sentence into a brief (does not create the project)")
+@v1.post("/briefs", tags=["elicitation"],
+         summary="Turn one sentence into a draft brief (stores nothing)")
 def interview(body: InterviewRequest) -> dict[str, Any]:
     """One sentence in, a structured brief out — plus what had to be assumed.
 
-    Deliberately does NOT create the project. The user sees the brief, corrects the
-    assumptions, and only then commits: CLAUDE.md §2, nothing is generated until the
-    brief exists and is right.
+    Deliberately does NOT create the project, and stores nothing: the draft is
+    returned, not kept, so this answers 200 rather than 201. The user sees the
+    brief, corrects the assumptions, and only then commits with POST
+    /v1/projects: CLAUDE.md §2, nothing is generated until the brief exists and
+    is right.
     """
     from sparrow.agents.interviewer import BriefDraft
 
@@ -520,12 +798,17 @@ def interview(body: InterviewRequest) -> dict[str, Any]:
     }
 
 
-@app.post("/projects", tags=["projects"], summary="Create a project from a brief and reference urls")
-def create_project(body: CreateProject) -> dict[str, Any]:
+@v1.post("/projects", tags=["projects"], status_code=201,
+         summary="Create a project from a brief and reference urls")
+def create_project(body: CreateProject, response: Response,
+                   user: auth.User = Depends(_guard)) -> dict[str, Any]:
     d = PROJECTS / body.project_id
     if (d / "blackboard.json").exists():
         raise HTTPException(409, "project already exists")
     d.mkdir(parents=True, exist_ok=True)
+    # Ownership first: a crash after this leaves a project its creator can
+    # see and clean up, never one that belongs to nobody.
+    auth.write_access(d, user.sub)
     bb = Blackboard(
         project_id=body.project_id,
         brief=Brief(product_name=body.product_name.strip(),
@@ -542,13 +825,17 @@ def create_project(body: CreateProject) -> dict[str, Any]:
         (d / steps.MAIN_REFERENCE).write_text(body.main_reference.strip())
     (d / steps.FLOW).write_text(body.flow)
     steps.make_workspace(_run_for(body.project_id), SCAFFOLD)
+    response.headers["Location"] = f"{V1}/projects/{body.project_id}"
     return {"project_id": body.project_id, "stage": Stage.BRIEF.value}
 
 
-@app.post("/projects/{pid}/rebind", tags=["artifacts"],
-          summary="Re-bind a drifted export to the preview path and rebuild")
+@v1.put("/projects/{pid}/preview", tags=["artifacts"],
+        summary="Re-bind a drifted export to the preview path and rebuild")
 def rebind(pid: str) -> dict[str, Any]:
     """Repair a preview whose export was built for a different path.
+
+    PUT because it is idempotent: it makes the export agree with its path, and
+    asking again when they already agree changes nothing and rebuilds nothing.
 
     Two things must agree: `basePath` in next.config.ts, which Next uses for its
     own `_next/…` URLs, and the prefix on every `/assets/…` src in the section
@@ -568,9 +855,15 @@ def rebind(pid: str) -> dict[str, Any]:
     built = False
     if changed["config"] or changed["sections"]:
         try:
-            subprocess.run(["pnpm", "build"], cwd=run.workspace, check=True,
-                           capture_output=True, timeout=900)
+            # Workspaces no longer carry node_modules by default (an agent
+            # build never needed them here); a repair installs on demand.
+            if not (run.workspace / "node_modules").is_dir():
+                steps.install_deps(run.workspace)
+            subprocess.run([shutil.which("pnpm") or "pnpm", "build"], cwd=run.workspace,
+                           check=True, capture_output=True, timeout=900)
             built = True
+        except RuntimeError as e:
+            raise HTTPException(503, f"re-bound, but cannot rebuild here: {e}")
         except subprocess.CalledProcessError as e:
             raise HTTPException(
                 500, f"re-bound, but the rebuild failed: "
@@ -584,9 +877,45 @@ def rebind(pid: str) -> dict[str, Any]:
             "preview_bound": steps.preview_bound(run)}
 
 
-@app.get("/projects", tags=["projects"], summary="List projects")
-def list_projects() -> list[dict[str, Any]]:
-    """One unreadable project must not take down the list.
+def _encode_cursor(row: dict[str, Any]) -> str:
+    raw = json.dumps([row["updated_at"], row["project_id"]]).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str) -> tuple[float, str]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        updated_at, pid = json.loads(raw)
+        return float(updated_at), str(pid)
+    except (ValueError, TypeError):
+        raise HTTPException(400, "cursor is not one this API issued — "
+                                 "pass back `next_cursor` exactly as it was given")
+
+
+@v1.get("/projects", tags=["projects"], summary="List projects, newest first, a page at a time")
+def list_projects(limit: int = Query(50, ge=1, le=200),
+                  cursor: str | None = None,
+                  user: auth.User = Depends(_guard)) -> dict[str, Any]:
+    """`{items, next_cursor}`. Pass `next_cursor` back as `cursor` for the next
+    page; it is null on the last one.
+
+    A keyset cursor — the (updated_at, id) of the last row seen — rather than
+    an offset: a project touched while someone pages moves to the top, and an
+    offset would then skip one row and show another twice.
+    """
+    rows = _project_rows(user)
+    if cursor:
+        after = _decode_cursor(cursor)
+        rows = [r for r in rows if (r["updated_at"], r["project_id"]) < after]
+    page = rows[:limit]
+    more = len(rows) > limit
+    return {"items": page, "next_cursor": _encode_cursor(page[-1]) if more else None}
+
+
+def _project_rows(user: auth.User) -> list[dict[str, Any]]:
+    """The projects this user may see: their own, and any shared read-only.
+
+    One unreadable project must not take down the list.
 
     Blackboards written before a schema change do not validate against the current
     models — `Color.name` and the three font roles were both added mid-flight. A
@@ -596,6 +925,10 @@ def list_projects() -> list[dict[str, Any]]:
     out = []
     for f in PROJECTS.glob("*/blackboard.json"):
         d = f.parent
+        # Checked before anything is read from the project: a row the user may
+        # not see must not cost a blackboard parse or a preview check either.
+        if not auth.PID.fullmatch(d.name) or not auth.may_read(user, d):
+            continue
         # The DIRECTORY name, never bb.project_id. Every URL in this API is
         # keyed by the directory, and a project copied from another carries the
         # original's id inside its blackboard — `_assetgate-live` says
@@ -608,7 +941,7 @@ def list_projects() -> list[dict[str, Any]]:
             "has_preview": (d / "workspace/out/index.html").is_file(),
             # Present is not the same as usable: an export built for a different
             # path serves a page whose images all 404. False here means the UI
-            # should offer POST /projects/{id}/rebind, not an iframe.
+            # should offer PUT /v1/projects/{id}/preview, not an iframe.
             "preview_bound": steps.preview_bound(_run_for(d.name))
             if (d / "workspace/out/index.html").is_file() else True,
             # Whether GET /projects/{id}/thumb can answer without launching a
@@ -619,6 +952,10 @@ def list_projects() -> list[dict[str, Any]]:
             # the console showed "Stopped at sources" over a run that was in
             # the middle of extracting sources.
             "running": d.name in _ADVANCING,
+            # False on a project shared read-only by someone else: the console
+            # shows it, and offers nothing that would change it.
+            "owned": auth.is_owner(user, d),
+            "public_read": auth.read_access(d)["public_read"],
         }
         try:
             bb = Blackboard.model_validate_json(f.read_text())
@@ -650,8 +987,9 @@ def list_projects() -> list[dict[str, Any]]:
         }
         out.append(row)
     # Most recently touched first: a list of a dozen projects in directory order
-    # buries the one the user was just working on.
-    out.sort(key=lambda r: r["updated_at"], reverse=True)
+    # buries the one the user was just working on. The id breaks ties, so the
+    # order is total and a cursor never lands between two equal rows.
+    out.sort(key=lambda r: (r["updated_at"], r["project_id"]), reverse=True)
     return out
 
 
@@ -664,8 +1002,8 @@ class BriefPatch(BaseModel):
         {"product_name": "voiceowl.ai"}]}}
 
 
-@app.patch("/projects/{pid}/brief", tags=["projects"],
-           summary="Correct the brief after gate 1 has closed")
+@v1.patch("/projects/{pid}/brief", tags=["projects"],
+          summary="Correct the brief after gate 1 has closed")
 def patch_brief(pid: str, body: BriefPatch) -> dict[str, Any]:
     """Settle a name on a project that has already been built.
 
@@ -681,7 +1019,8 @@ def patch_brief(pid: str, body: BriefPatch) -> dict[str, Any]:
 
     Fixing the name is not enough on its own. Imagery generated before the
     correction still shows whatever the curator guessed, so follow this with
-    /rebuild naming those assets — the response says which ones carry a brand.
+    POST …/rebuilds naming those assets — the response says which ones carry a
+    brand.
     """
     run = _run_for(pid)
     if pid in _ADVANCING:
@@ -692,10 +1031,32 @@ def patch_brief(pid: str, body: BriefPatch) -> dict[str, Any]:
         raise HTTPException(400, str(e))
     return {"project_id": pid, "product_name": name,
             "next": "imagery generated before this still shows the old name — "
-                    "POST /projects/{pid}/rebuild with the assets that carry a brand"}
+                    f"POST {V1}/projects/{pid}/rebuilds with the assets that carry a brand"}
 
 
-@app.get("/projects/{pid}", tags=["projects"], summary="Blackboard, stage, spend and recent log")
+class ProjectPatch(BaseModel):
+    """Who else may look. `public_read: true` shares the project read-only with
+    every signed-in user — the demo case: an interviewer with a viewer account
+    sees the finished site, its gates and its log, and can change nothing."""
+
+    public_read: bool
+
+    model_config = {"json_schema_extra": {"examples": [{"public_read": True}]}}
+
+
+@v1.patch("/projects/{pid}", tags=["projects"],
+          summary="Share a project read-only with every signed-in user, or stop")
+def patch_project(pid: str, body: ProjectPatch,
+                  user: auth.User = Depends(_guard)) -> dict[str, Any]:
+    d = PROJECTS / pid
+    # `_guard` has already refused anyone but the owner; the owner recorded is
+    # kept as it is, so a legacy project gets its owner written down here.
+    owner = auth.read_access(d)["owner"] or user.sub
+    auth.write_access(d, owner, public_read=body.public_read)
+    return {"project_id": pid, "public_read": body.public_read}
+
+
+@v1.get("/projects/{pid}", tags=["projects"], summary="Blackboard, stage, spend and recent log")
 def get_project(pid: str) -> dict[str, Any]:
     run = _run_for(pid)
     bb = Blackboard.model_validate_json(run.blackboard_path.read_text())
@@ -707,60 +1068,117 @@ def get_project(pid: str) -> dict[str, Any]:
         # Seconds since the in-flight run last reported anything; null when
         # nothing is running. The client decides what counts as stuck.
         "silent_for": (round(time.monotonic() - live.last_event_at) if live else None),
-        "spent": round(run.spent, 4),
+        # Real spend: pipeline calls plus every agent call, studio turns included
+        # (`_real_spend`). The breakdown says where it went.
+        "spent": _real_spend(pid)["total"],
+        "spent_breakdown": _real_spend(pid),
         "awaiting_gate": run.pending.gate.value if run.pending else None,
         # Handed to the studio: the workshop's copy is the live site, and the
         # pipeline no longer runs on this project.
         "in_studio": _in_studio(pid),
+        # A link opened in a new tab has no card to say this; the console
+        # needs it to show the built site instead of "Building preview…".
+        "has_preview": _in_studio(pid) or (PROJECTS / pid / "workspace/out/index.html").is_file(),
         "blackboard": bb.model_dump(mode="json"),
         "log": [{"stage": e.stage.value, "kind": e.kind, "message": e.message,
                  "cost": e.cost} for e in run.log[-60:]],
     }
 
 
-@app.post("/projects/{pid}/advance", tags=["run"], summary="Run until the next gate (SSE stream)")
-def advance(pid: str) -> StreamingResponse:
-    """Run until the next gate. Server-sent events, one per stage transition.
+@v1.post("/projects/{pid}/runs", tags=["run"], status_code=202,
+         summary="Start a run to the next gate (202 + Location of the run)")
+def start_run(pid: str, response: Response,
+              user: auth.User = Depends(_guard)) -> dict[str, Any]:
+    """Run until the next gate, on a server thread. Returns at once.
 
-    The run is driven on a server thread, so it keeps going if the client
-    disconnects — closing a tab does not throw away work already paid for.
-    Reconnect with this same call, or read-only with `GET /projects/{id}/events`,
-    to get everything emitted so far and then the live tail.
+    202 Accepted with `Location: /v1/projects/{id}/runs/{rid}`: the run is a
+    resource, and its progress is `GET {Location}/events` (SSE — replay, then
+    the live tail). The thread does not depend on anyone listening, so closing
+    a tab does not throw away work already paid for.
 
-    A second advance while one is in flight ATTACHES to it rather than starting
-    another: there is one generator over the stages, so nothing is written or
-    billed twice.
+    If a run is already in flight this answers 200 with THAT run instead of
+    starting another. There is one generator over the stages, so nothing is
+    written or billed twice — and a 409 here is what once left the console
+    unable to show a run it had not started.
     """
     run = _run_for(pid)
     _not_in_studio(pid, advancing=True)
-    # Already in flight: attach rather than refuse. There is still exactly one
-    # generator over the stages — the second caller gets its history and then
-    # its tail, and bills nothing. The 409 this used to raise is what left the
-    # console unable to show a run it had not started.
-    live = _LIVE.get(pid) or _Live(pid, run).start()
-    return StreamingResponse(_sse(live), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache",
-                                      "X-Accel-Buffering": "no"})
+    live = _LIVE.get(pid)
+    if live is not None:
+        # Attaching costs nothing, so neither limit below applies to it.
+        response.status_code = 200
+    else:
+        budget_left = _check_money(user)
+        busy = [l for l in _LIVE.values() if not l.done and l.user == user.sub]
+        if len(busy) >= limits.max_parallel_runs():
+            raise limits.too_many(
+                limits.Budget("parallel", limits.max_parallel_runs(), 60), 30,
+                f"one run at a time — {busy[0].pid!r} is still running. Wait for "
+                "its gate, or stop it, before starting another")
+        live = _Live(pid, run, user=user.sub, budget_left=budget_left).start()
+    view = _run_view(live)
+    response.headers["Location"] = view["links"]["self"]
+    return view
 
 
-@app.post("/projects/{pid}/stop", tags=["run"],
-          summary="Stop the in-flight run, and any agent turn, now")
-def stop(pid: str) -> dict[str, Any]:
-    """Stop a running advance, studio turn or follow-up.
+@v1.get("/projects/{pid}/runs/{rid}", tags=["run"],
+        summary="One run: running or finished (`current` = the one running now)")
+def get_run(pid: str, rid: str) -> dict[str, Any]:
+    _run_for(pid)  # 404 on an unknown project
+    live = _find_run(pid, rid)
+    if live is None:
+        raise HTTPException(404, "nothing is running for this project" if rid == "current"
+                            else f"no run {rid!r} — only the project's latest run is kept")
+    return _run_view(live)
+
+
+@v1.get("/projects/{pid}/runs/{rid}/events", tags=["run"],
+        summary="A run's events: everything so far, then the live tail (SSE)")
+def run_events(pid: str, rid: str) -> StreamingResponse:
+    """Read-only: this never starts a run.
+
+    By id, a finished run replays its whole history and ends — so a leg that
+    reached its gate before the client subscribed is still seen in full.
+    `current` with nothing running ends at once with `event: end`, and the
+    caller should read GET /v1/projects/{id} for where the project is parked.
+    GET, so a plain EventSource can use it.
+    """
+    _run_for(pid)  # 404 on an unknown project
+    live = _find_run(pid, rid)
+    if live is None:
+        if rid != "current":
+            raise HTTPException(404, f"no run {rid!r} — only the project's latest run is kept")
+
+        def nothing():
+            yield "event: end\ndata: {}\n\n"
+        return StreamingResponse(nothing(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache"})
+    return _sse_response(_sse(live))
+
+
+@v1.delete("/projects/{pid}/runs/{rid}", tags=["run"], status_code=202,
+           summary="Stop a run, and any agent turn, now")
+def stop_run(pid: str, rid: str) -> dict[str, Any]:
+    """Stop a running leg, studio turn or follow-up. 202: the stop is asked
+    for here and happens at the run's next event.
 
     The only way to stop a run used to be killing the server, and that left an
     orphaned worker serving stale state on the same port — which then ran a
     design stage nobody asked for. The run itself is cooperative: it stops at
     the next event it reports, so no stage is cut off halfway through a write,
-    and the next /advance resumes from the same stage.
+    and the next POST …/runs resumes from the same stage.
 
     The agent is not cooperative and does not need to be. Its turn runs in the
     workshop, on a thread built to outlive whoever was listening, so flagging
     the run alone left a build spending for minutes after "stopped" and holding
     the lock the resumed build then hit as 409. The workshop turn is cancelled
-    outright and its edits rolled back.
+    outright and its edits rolled back. That is why `current` also stops a
+    studio turn that has no pipeline run behind it.
     """
+    _run_for(pid)  # 404 on an unknown project
     live = _LIVE.get(pid)
+    if rid != "current" and (live is None or live.id != rid):
+        raise HTTPException(409, f"run {rid!r} is not running")
     if live is not None:
         live.run.stop_requested = True
     agent = False
@@ -770,45 +1188,47 @@ def stop(pid: str) -> dict[str, Any]:
         pass                    # no workshop configured, or it is down: nothing to cancel
     if live is None and not agent:
         raise HTTPException(409, "nothing is running for this project")
-    return {"project_id": pid, "stopping": True, "agent_stopped": agent,
+    return {"project_id": pid, "run_id": live.id if live else None,
+            "stopping": True, "agent_stopped": agent,
             "note": ("the agent's turn was stopped and its edits discarded; "
                      if agent else "") + ("the run stops at its next event"
                                           if live is not None else "")}
 
 
-@app.get("/projects/{pid}/events", tags=["run"],
-         summary="Follow a run that is already advancing (SSE)")
-def follow(pid: str) -> StreamingResponse:
-    """Everything the in-flight run has emitted so far, then the live tail.
+def _legacy_urls(pid: str, value: Any) -> Any:
+    """Bring a gate persisted before /v1 up to date on the way out.
 
-    Read-only: this never starts a run. If nothing is advancing it ends at
-    once with `event: end`, and the caller should read GET /projects/{id} for
-    where the project is parked instead. GET rather than POST so a plain
-    EventSource can use it.
+    An open gate is saved with its options (`pending.json`) and restored on
+    restart, so a project paused at a gate when this API moved to /v1 still
+    carries `/projects/{id}/specimens/…` and `post_file_to` from before. Those
+    are rewritten here rather than migrated on disk: a read cannot corrupt a
+    project. The preview path is left alone — it never moved.
     """
-    _run_for(pid)  # 404 on an unknown project
-    live = _LIVE.get(pid)
-    if live is None:
-        def nothing():
-            yield "event: end\ndata: {}\n\n"
-        return StreamingResponse(nothing(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache"})
-    return StreamingResponse(_sse(live), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache",
-                                      "X-Accel-Buffering": "no"})
+    old = f"/projects/{pid}/"
+    if isinstance(value, str):
+        if value.startswith(old) and not value.startswith(f"{old}preview"):
+            return V1 + value
+        return value
+    if isinstance(value, list):
+        return [_legacy_urls(pid, v) for v in value]
+    if isinstance(value, dict):
+        return {("put_file_to" if k == "post_file_to" else k): _legacy_urls(pid, v)
+                for k, v in value.items()}
+    return value
 
 
-@app.get("/projects/{pid}/gate", tags=["run"], summary="What the run is waiting for, and the options")
+@v1.get("/projects/{pid}/gate", tags=["run"], summary="What the run is waiting for, and the options")
 def get_gate(pid: str) -> dict[str, Any]:
     run = _run_for(pid)
     if run.pending is None:
         return {"awaiting": False}
     r = run.pending
     return {"awaiting": True, "gate": r.gate.value, "question": r.question,
-            "options": r.options, "artifacts": r.artifacts}
+            "options": _legacy_urls(pid, r.options),
+            "artifacts": _legacy_urls(pid, r.artifacts)}
 
 
-@app.post("/projects/{pid}/gate", tags=["run"], summary="Answer the open gate")
+@v1.post("/projects/{pid}/gate/answers", tags=["run"], summary="Answer the open gate")
 def answer_gate(pid: str, body: GateAnswer) -> dict[str, Any]:
     run = _run_for(pid)
     if run.pending is None:
@@ -856,7 +1276,7 @@ class Rebuild(BaseModel):
 
     sections: list[str] = []
     assets: list[str] = []
-    # Where the next /advance picks up. Only the three stages that consume what
+    # Where the next run picks up. Only the three stages that consume what
     # is ALREADY on the blackboard are allowed: `sources` re-fetches every
     # reference site and `design` re-proposes directions, which is a whole run's
     # cost and a gate the user already answered.
@@ -870,10 +1290,14 @@ class Rebuild(BaseModel):
 REBUILDABLE = {Stage.ASSETS, Stage.BUILD, Stage.VERIFY}
 
 
-@app.post("/projects/{pid}/rebuild", tags=["run"],
-          summary="Re-make named sections or assets, then advance from a later stage")
+@v1.post("/projects/{pid}/rebuilds", tags=["run"],
+         summary="Reset named sections or assets for re-making, from a later stage")
 def rebuild(pid: str, body: Rebuild) -> dict[str, Any]:
     """The user-facing half of resume.
+
+    A rebuild is a request to re-make named parts. It resets them and moves the
+    stage pointer; it does not start anything, so the work itself is the next
+    POST …/runs — which keeps every paid action behind one route.
 
     `step_build` keeps a section it has already built and `step_assets` keeps an
     asset it has already produced — both deliberately, because re-running either
@@ -910,10 +1334,10 @@ def rebuild(pid: str, body: Rebuild) -> dict[str, Any]:
     run.stage = stage
     return {"stage": stage.value, "sections_reset": sections,
             "assets_reset": assets,
-            "next": f"POST /projects/{pid}/advance"}
+            "next": f"POST {V1}/projects/{pid}/runs"}
 
 
-@app.get("/projects/{pid}/directions", tags=["run"], summary="The three design directions proposed at gate 2")
+@v1.get("/projects/{pid}/directions", tags=["run"], summary="The three design directions proposed at gate 2")
 def directions(pid: str) -> list[dict[str, Any]]:
     p = PROJECTS / pid / "directions.json"
     if not p.exists():
@@ -921,8 +1345,8 @@ def directions(pid: str) -> list[dict[str, Any]]:
     return json.loads(p.read_text())
 
 
-@app.get("/projects/{pid}/assets", tags=["run"],
-         summary="Every image this run needs, and what has been decided for each")
+@v1.get("/projects/{pid}/assets", tags=["run"],
+        summary="Every image this run needs, and what has been decided for each")
 def asset_plan(pid: str) -> list[dict[str, Any]]:
     """The per-image plan the asset gate is asking about.
 
@@ -940,13 +1364,15 @@ def asset_plan(pid: str) -> list[dict[str, Any]]:
     return plan
 
 
-@app.post("/projects/{pid}/assets/{asset_id}", tags=["run"],
-          summary="Upload the user's own image for one asset")
+@v1.put("/projects/{pid}/assets/{asset_id}", tags=["run"],
+        summary="Upload the user's own image for one asset")
 async def upload_asset(pid: str, asset_id: str,
                        file: UploadFile = File(...)) -> dict[str, Any]:
     """The user's real material, entering the run.
 
-    Post the file FIRST, then answer the gate with `"upload"` for this asset —
+    PUT: the slot has one file, and putting another replaces it.
+
+    Put the file FIRST, then answer the gate with `"upload"` for this asset —
     answering `upload` with no file is refused rather than quietly falling back
     to a generated image, because a silent fallback is exactly how every site in
     this category ends up filled with pictures nobody chose.
@@ -971,8 +1397,8 @@ async def upload_asset(pid: str, asset_id: str,
             "next": "answer the asset gate with this asset set to 'upload'"}
 
 
-@app.post("/projects/{pid}/owner-images", tags=["run"],
-          summary="Add another of the user's own images, beyond the planned slots")
+@v1.post("/projects/{pid}/images", tags=["run"], status_code=201,
+         summary="Add another of the user's own images, beyond the planned slots")
 async def add_owner_image(pid: str, caption: str = Form(...),
                           file: UploadFile = File(...),
                           as_is: bool = Form(False)) -> dict[str, Any]:
@@ -1002,9 +1428,9 @@ async def add_owner_image(pid: str, caption: str = Form(...),
 # 405 — which reads as "broken" rather than "not built yet". FastAPI derives the
 # HEAD response from the GET handler, so the body is never sent.
 @app.api_route("/projects/{pid}/preview/{path:path}", methods=["GET", "HEAD"],
-               tags=["artifacts"],
+               tags=["artifacts"], dependencies=[Depends(_ip_limit), Depends(_guard)],
                summary="The built site, static — drop in an iframe")
-def preview(pid: str, path: str = "") -> Any:
+def preview(request: Request, pid: str, path: str = "") -> Any:
     """Serve the static export under a per-project prefix.
 
     The export is built for a site root, so its HTML asks for `/_next/static/…`
@@ -1018,7 +1444,7 @@ def preview(pid: str, path: str = "") -> Any:
     portable: the same `out/` can be dropped on any host without a rebuild.
     """
     if _in_studio(pid):
-        return _studio_preview(pid, path)
+        return _studio_preview(pid, path, request.headers.get("range"))
     base = (PROJECTS / pid / "workspace" / "out").resolve()
     target = (base / (path or "index.html")).resolve()
     if not str(target).startswith(str(base)):      # no traversal out of the export
@@ -1037,8 +1463,8 @@ def preview(pid: str, path: str = "") -> Any:
     return FileResponse(target)
 
 
-@app.get("/projects/{pid}/files/{path:path}", tags=["artifacts"],
-         summary="A produced asset, from the moment it exists")
+@v1.get("/projects/{pid}/files/{path:path}", tags=["artifacts"],
+        summary="A produced asset, from the moment it exists")
 def produced_file(pid: str, path: str) -> FileResponse:
     """Serve `workspace/public/<path>` — the blackboard's `Asset.path` resolves
     here directly.
@@ -1057,8 +1483,8 @@ def produced_file(pid: str, path: str) -> FileResponse:
     return FileResponse(target, headers={"Cache-Control": "public, max-age=3600"})
 
 
-@app.get("/projects/{pid}/specimens/{name}", tags=["artifacts"],
-         summary="A rendered design direction, or the source palettes")
+@v1.get("/projects/{pid}/specimens/{name}", tags=["artifacts"],
+        summary="A rendered design direction, or the source palettes")
 def specimen(pid: str, name: str) -> FileResponse:
     base = (PROJECTS / pid / "specimens").resolve()
     target = (base / name).resolve()
@@ -1067,7 +1493,7 @@ def specimen(pid: str, name: str) -> FileResponse:
     return FileResponse(target)
 
 
-@app.get("/projects/{pid}/shots/{name:path}", tags=["artifacts"], summary="A capture")
+@v1.get("/projects/{pid}/shots/{name:path}", tags=["artifacts"], summary="A capture")
 def shot(pid: str, name: str) -> FileResponse:
     # `{name:path}`, not `{name}`: the captures live one level down in
     # `shots/sections/`, and a plain path parameter stops at the slash, so
@@ -1081,8 +1507,8 @@ def shot(pid: str, name: str) -> FileResponse:
     return FileResponse(target, headers={"Cache-Control": "public, max-age=31536000"})
 
 
-@app.get("/projects/{pid}/thumb", tags=["artifacts"],
-         summary="A small still of the built page, rendered once and cached")
+@v1.get("/projects/{pid}/thumb", tags=["artifacts"],
+        summary="A small still of the built page, rendered once and cached")
 def thumb(pid: str) -> FileResponse:
     """The home screen's card image.
 
@@ -1120,15 +1546,15 @@ def thumb(pid: str) -> FileResponse:
     return FileResponse(cached, headers={"Cache-Control": "public, max-age=86400"})
 
 
-@app.get("/projects/{pid}/logs", tags=["artifacts"],
-         summary="Replay a project's log — every request, stage and model call")
+@v1.get("/projects/{pid}/logs", tags=["artifacts"],
+        summary="Replay a project's log — every request, stage and model call")
 def logs(pid: str, kind: str | None = None, limit: int = 500) -> dict[str, Any]:
     kinds = {k.strip() for k in kind.split(",")} if kind else None
     return {"project_id": pid, "events": telemetry.read_run(pid, kinds, limit)}
 
 
-@app.get("/projects/{pid}/logs/summary", tags=["artifacts"],
-         summary="What a run cost, broken down by agent")
+@v1.get("/projects/{pid}/logs/summary", tags=["artifacts"],
+        summary="What a run cost, broken down by agent")
 def logs_summary(pid: str) -> dict[str, Any]:
     return telemetry.summarise_run(pid)
 
@@ -1185,19 +1611,26 @@ def _not_in_studio(pid: str, advancing: bool = False) -> None:
                                  "the pipeline no longer runs on it")
 
 
-def _studio_preview(pid: str, path: str) -> Response:
+def _studio_preview(pid: str, path: str, range_: str | None = None) -> Response:
     try:
         store.valid_pid(pid)
-        r = _workshop().preview(pid, path)
+        r = _workshop().preview(pid, path, range_)
     except (WorkshopError, store.StoreError) as e:
         raise HTTPException(502, f"studio preview unavailable: {e}")
     except httpx.HTTPError as e:
         raise HTTPException(502, f"studio preview unavailable: {type(e).__name__}")
-    if r.status_code >= 400:
+    if r.status_code >= 400 and r.status_code != 416:
         raise HTTPException(r.status_code, path)
-    # No caching: the same URL changes with every studio edit.
-    return Response(r.content, media_type=r.headers.get("content-type"),
-                    headers={"Cache-Control": "no-store"})
+    # The workshop's answer to a Range request is relayed as it came: 206 with
+    # its Content-Range, or 416 for a range past the end. Rewriting it as a
+    # 200 is what kept every generated video from playing.
+    headers = {"Cache-Control": "no-store",       # the same URL changes with every edit
+               "Accept-Ranges": "bytes"}
+    for name in ("content-range",):
+        if name in r.headers:
+            headers[name] = r.headers[name]
+    return Response(r.content, status_code=r.status_code,
+                    media_type=r.headers.get("content-type"), headers=headers)
 
 
 def _handover(pid: str, run: Run, ws: Workshop) -> None:
@@ -1218,16 +1651,21 @@ def _relay(e: WorkshopError) -> HTTPException:
     return HTTPException(e.status if e.status < 500 else 502, e.detail)
 
 
-@app.post("/projects/{pid}/studio/turns", tags=["studio"],
-          summary="Ask the studio agent to change the finished site (SSE stream)")
-def studio_turn(pid: str, body: StudioTurn) -> StreamingResponse:
+@v1.post("/projects/{pid}/studio/turns", tags=["studio"],
+         summary="Ask the studio agent to change the finished site (SSE stream)")
+def studio_turn(pid: str, body: StudioTurn,
+                user: auth.User = Depends(_guard)) -> StreamingResponse:
     """One request from the user, e.g. "add a pricing page".
 
     The first call hands the generated workspace to the workshop; from then on
     the workshop's copy is the one that changes. Events: `status`, `tool`
     (which tool on which file), `tool_error`, and finally `done` (the agent's
     reply, the files changed, the checkpoint) or `error`.
+
+    A turn is paid agent work, so it is refused past the daily cap. Unlike a
+    run it is not stopped part-way: the cap is checked before it starts.
     """
+    _check_money(user)
     run = _studio_ready(pid)
     ws = _workshop()
     try:
@@ -1254,33 +1692,43 @@ def studio_turn(pid: str, body: StudioTurn) -> StreamingResponse:
 
 class FollowupAnswer(BaseModel):
     """The owner's material, after the first version. Same shape as the
-    material gate's answer: post files to /assets/{id} first."""
+    material gate's answer: PUT files to …/assets/{id} first."""
 
     assets: dict[str, str] = {}     # asset_id -> upload | as_is | generate | wordmark | skip
     content: dict[str, str] = {}    # ask_id -> the owner's real answer ("" keeps it out)
 
 
-@app.get("/projects/{pid}/followups", tags=["studio"],
-         summary="What the fast flow held back to ask once the first version exists")
+@v1.get("/projects/{pid}/followups", tags=["studio"],
+        summary="What the fast flow held back to ask once the first version exists")
 def get_followups(pid: str) -> dict[str, Any]:
     """Each question carries `used` — what the first version did instead
     (generate, wordmark, skip, retracted) — so the interface can say so."""
-    f = steps.load_followups(_run_for(pid))
+    run = _run_for(pid)
+    f = steps.load_followups(run)
     waiting = [] if f.get("answered") else f.get("options", [])
+    # "First version: a generated image" over a flat grey placeholder was the
+    # wrong answer to show, and picking "generate" again did nothing — it
+    # matched what was supposedly used. Still a stand-in after the build means
+    # the generation failed.
+    failed = steps.pending_assets(run)
+    waiting = [dict(o, used="failed") if o.get("asset_id") in failed and o.get("used") == "generate"
+               else o for o in waiting]
     return {"waiting": bool(waiting), "options": waiting,
             "question": (f"{len(waiting)} thing(s) on this page only you can give us. "
                          "Each one shows what the first version used instead."
                          if waiting else "")}
 
 
-@app.post("/projects/{pid}/followups", tags=["studio"],
-          summary="Apply the owner's material to the first version (SSE stream)")
-def answer_followups(pid: str, body: FollowupAnswer) -> StreamingResponse:
+@v1.post("/projects/{pid}/followups", tags=["studio"],
+         summary="Apply the owner's material to the first version (SSE stream)")
+def answer_followups(pid: str, body: FollowupAnswer,
+                     user: auth.User = Depends(_guard)) -> StreamingResponse:
     """One studio turn carrying every answer at once, so the agent places the
     files and facts together and looks at the page once. Answering with what
     the first version already did (or `skip`) changes nothing and costs nothing."""
     from sparrow import agent_build
 
+    _check_money(user)
     run = _studio_ready(pid)
     try:
         message, done = agent_build.followup_message(run, body.assets, body.content)
@@ -1328,8 +1776,8 @@ def _possible_claims(pid: str) -> str:
                      for r in rows[:5]) or "- none"
 
 
-@app.get("/projects/{pid}/studio/suggestions", tags=["studio"],
-         summary="Suggested next changes for this site, as chips")
+@v1.get("/projects/{pid}/studio/suggestions", tags=["studio"],
+        summary="Suggested next changes for this site, as chips")
 def studio_suggestions(pid: str) -> dict:
     """Six requests the owner can tap, written for this site.
 
@@ -1387,8 +1835,8 @@ def studio_suggestions(pid: str) -> dict:
     return out
 
 
-@app.get("/projects/{pid}/studio/checkpoints", tags=["studio"],
-         summary="The edit history, newest first")
+@v1.get("/projects/{pid}/studio/checkpoints", tags=["studio"],
+        summary="The edit history, newest first")
 def studio_checkpoints(pid: str) -> list[dict]:
     _run_for(pid)
     try:
@@ -1397,27 +1845,34 @@ def studio_checkpoints(pid: str) -> list[dict]:
         raise _relay(e)
 
 
-@app.post("/projects/{pid}/studio/undo", tags=["studio"], summary="Undo the latest edit")
-def studio_undo(pid: str) -> dict:
+class StudioRestore(BaseModel):
+    """`previous` is undo: the checkpoint before the latest one."""
+
+    checkpoint_id: str
+
+    model_config = {"json_schema_extra": {"examples": [
+        {"checkpoint_id": "previous"}, {"checkpoint_id": "3f2a9c1"}]}}
+
+
+@v1.post("/projects/{pid}/studio/restores", tags=["studio"], status_code=201,
+         summary="Go back to an earlier version (recorded as a new one)")
+def studio_restore(pid: str, body: StudioRestore) -> dict:
+    """Undo and restore were two verbs for one thing — the workshop's undo IS
+    a restore of the checkpoint before the latest — so they are one resource.
+    A restore never rewrites history: it records a new checkpoint, hence 201.
+    `previous` keeps undo's own message ("Undid: …") and its "nothing to undo"
+    refusal on a site with a single version."""
     _run_for(pid)
     try:
-        return _workshop().undo(pid)
+        if body.checkpoint_id == "previous":
+            return _workshop().undo(pid)
+        return _workshop().restore(pid, body.checkpoint_id)
     except WorkshopError as e:
         raise _relay(e)
 
 
-@app.post("/projects/{pid}/studio/restore/{cid}", tags=["studio"],
-          summary="Go back to an earlier version (recorded as a new one)")
-def studio_restore(pid: str, cid: str) -> dict:
-    _run_for(pid)
-    try:
-        return _workshop().restore(pid, cid)
-    except WorkshopError as e:
-        raise _relay(e)
-
-
-@app.get("/projects/{pid}/studio/pages", tags=["studio"],
-         summary="The built site's pages, as URL paths under the preview")
+@v1.get("/projects/{pid}/studio/pages", tags=["studio"],
+        summary="The built site's pages, as URL paths under the preview")
 def studio_pages(pid: str) -> list[str]:
     """Where the preview can go. From the workshop once the studio holds the
     site — it may have pages the generated export never had."""
@@ -1433,3 +1888,7 @@ def studio_pages(pid: str) -> list[str]:
 @app.get("/health", tags=["projects"], summary="Liveness")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+# Last, on purpose — see where `v1` is declared.
+app.include_router(v1)

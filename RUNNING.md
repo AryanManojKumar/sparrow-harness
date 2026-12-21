@@ -13,9 +13,9 @@
 Four processes. Three are Python (FastAPI/uvicorn) in `backend/`, one is the Next.js console.
 
 ```
- browser ──► FRONTEND  :3000   Next.js console (frontend/)
-                │
-                ▼  NEXT_PUBLIC_API_URL
+ browser ──► FRONTEND  :3000   Next.js console (frontend/) — Auth0 sign-in, session cookie
+   cookie       │
+                ▼  /api/* forwarded server-side, Bearer <the user's Auth0 access token>
              OFFICE    :8000   sparrow.api — the pipeline, blackboards, provider keys
                 │
                 ▼  Bearer WORKSHOP_TOKEN
@@ -39,7 +39,7 @@ every project with one `curl` (measured). Full reasoning: docstrings at the top 
 | office | Python, Playwright Chromium, Node + pnpm, ffmpeg | `backend/.env` |
 | gateway | Python | `backend/.env` |
 | workshop | Python + DeepSeek Harness SDK, Node, **bwrap (Linux only)** | `backend/workshop.env` — deliberately NOT `.env` |
-| frontend | Node + pnpm | `NEXT_PUBLIC_API_URL` (default `http://localhost:8000`) |
+| frontend | Node + pnpm | `frontend/.env.local` — `SPARROW_API_URL`, `AUTH0_*` (§2.1) |
 
 **The workshop only runs on Linux.** Every agent turn and every build starts with `bwrap`,
 which does not exist on macOS, and there is no unjailed fallback (on purpose). On a Mac,
@@ -74,6 +74,8 @@ Copy `backend/.env.example` to `backend/.env`. Never commit it (it is gitignored
 | `WORKSHOP_TOKEN` | **yes** | 24+ random chars. Office sends it on every call to the workshop. Generate: `openssl rand -base64 32` |
 | `WORKSHOP_URL` | no | default `http://127.0.0.1:8100` |
 | `SPARROW_BUILDER` | no | `agent` (default) or `sections` |
+| `SPARROW_DAILY_SPEND_USD` | no | LLM dollars per user per rolling 24 h, default 15, `0` = off |
+| `SPARROW_MAX_PARALLEL_RUNS` | no | runs one user may have in flight, default 1 |
 
 The office reads `.env` **once at start**. `--reload` watches code, not `.env` — restart
 the office after changing it.
@@ -98,6 +100,52 @@ Quick way to create it from `.env`:
 cd backend
 grep '^WORKSHOP_TOKEN=' .env > workshop.env
 ```
+
+### 2.1 Sign-in (Auth0)
+
+The browser only ever talks to the console. The console signs the user in with Auth0 and
+keeps the session in an encrypted, HttpOnly cookie; its server forwards every API call and
+preview to the office with the user's access token. The office checks that token on every
+request and decides which projects the user may see. Neither side holds a password.
+
+**Local development without Auth0:** set `SPARROW_AUTH=off` in **both** `backend/.env` and
+`frontend/.env.local`. No login, one operator who owns every project — how it worked before.
+Never on a machine anyone else can reach.
+
+**With Auth0** (free tier is enough), in the [Auth0 dashboard](https://manage.auth0.com):
+
+1. **Applications → APIs → Create API.** Name `Sparrow`, identifier e.g.
+   `https://api.sparrow.dev` (a name, not a URL that must resolve), signing RS256.
+   In its **Settings**, turn on **Enable RBAC** and **Add Permissions in the Access Token**.
+   In **Permissions**, add `build:sites` ("start runs and spend money").
+   Under **Application Access**, allow user access.
+2. **Applications → Create Application → Regular Web Application.** In its settings:
+   - Allowed Callback URLs: `http://localhost:3000/auth/callback` (plus your demo domain's)
+   - Allowed Logout URLs: `http://localhost:3000` (plus your demo domain)
+   - **Advanced → Grant Types:** Authorization Code and **Refresh Token** on.
+3. **Authentication → Social:** turn on Google and/or GitHub. Auth0's built-in dev keys work
+   at once for testing (the login page warns while they are in use); for the public demo,
+   give Google and GitHub your own client id and secret — both are free, and Google's
+   needs a Google Cloud project but no billing account.
+4. **User Management → Roles:** create `builder` with the `build:sites` permission, and
+   assign it to yourself. Everyone else signs in as a viewer: they see only what is shared
+   with them (`PATCH /v1/projects/{id}` with `{"public_read": true}`) and can start nothing.
+
+Then:
+
+| Where | Variable | Value |
+|---|---|---|
+| `backend/.env` | `AUTH0_DOMAIN` | your tenant, e.g. `sparrow.eu.auth0.com` |
+| `backend/.env` | `AUTH0_AUDIENCE` | the API identifier from step 1 |
+| `backend/.env` | `SPARROW_LEGACY_OWNER` | your own Auth0 user id (User Management → Users), so projects made before sign-in are yours. Unset, they belong to nobody |
+| `frontend/.env.local` | `AUTH0_DOMAIN`, `AUTH0_AUDIENCE` | the same two values |
+| `frontend/.env.local` | `AUTH0_CLIENT_ID`, `AUTH0_CLIENT_SECRET` | from the application in step 2. The secret goes only in this file |
+| `frontend/.env.local` | `AUTH0_SECRET` | `openssl rand -hex 32` — encrypts the session cookie |
+| `frontend/.env.local` | `APP_BASE_URL` | `http://localhost:3000`, or the demo's `https://` address |
+| `frontend/.env.local` | `SPARROW_API_URL` | where the office listens, default `http://127.0.0.1:8000` |
+
+`frontend/.env.example` and `backend/.env.example` list them all. With no Auth0 settings and
+no `SPARROW_AUTH=off`, the office refuses every request (503): it fails closed, not open.
 
 ---
 
@@ -181,7 +229,7 @@ cd backend && uv run uvicorn sparrow.gateway:app --port 8001
 # 2 — workshop
 cd backend && uv run --extra workshop uvicorn --factory sparrow.workshop.app:create_app --port 8100
 
-# 3 — office  (API docs at http://localhost:8000/docs)
+# 3 — office  (API docs at http://localhost:8000/docs with SPARROW_AUTH=off or SPARROW_DOCS=1)
 cd backend && uv run sparrow serve --port 8000 --reload
 
 # 4 — frontend
@@ -256,7 +304,7 @@ network, not your Wi-Fi. The gateway and workshop stay on `127.0.0.1` — they o
 each other inside the VM.
 
 If `curl http://localhost:8000/health` does not answer from the Mac, point the frontend
-at the VM by name: `NEXT_PUBLIC_API_URL=http://sparrow.orb.local:8000 pnpm dev`.
+at the VM by name: `SPARROW_API_URL=http://sparrow.orb.local:8000 pnpm dev`.
 
 ---
 
@@ -265,11 +313,15 @@ at the VM by name: `NEXT_PUBLIC_API_URL=http://sparrow.orb.local:8000 pnpm dev`.
 What we used to test the harness: a fictional cat café, three real reference sites, eleven
 real photos. Through the console UI it is the same flow with buttons.
 
+These talk to the office directly, so they need either `SPARROW_AUTH=off` on it, or a
+token: add `-H "Authorization: Bearer $TOKEN"` to each, with an access token for the API
+from Auth0 (the API's **Test** tab issues one).
+
 ```bash
 API=http://localhost:8000
 
 # 1. create — the brief, the reference sites, and (optionally) which one is primary
-curl -X POST $API/projects -H 'content-type: application/json' -d '{
+curl -X POST $API/v1/projects -H 'content-type: application/json' -d '{
   "project_id": "tabby-hours",
   "product_name": "Tabby Hours",
   "category": "Local service: cat café with adoptable rescue cats",
@@ -283,26 +335,29 @@ curl -X POST $API/projects -H 'content-type: application/json' -d '{
   "main_reference": "https://crumbsandwhiskers.com"
 }'
 
-# 2. run to the next gate (SSE stream). Stops at: design direction
-curl -N -X POST $API/projects/tabby-hours/advance
-curl $API/projects/tabby-hours/gate                  # three directions + specimen images
-curl -X POST $API/projects/tabby-hours/gate -H 'content-type: application/json' -d '{"choice": 1}'
+# 2. start a run to the next gate, then stream ITS events (the run's URL is in the
+#    response). Stops at: design direction
+run() { curl -s -X POST $API/v1/projects/tabby-hours/runs \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["links"]["events"])'; }
+curl -N "$API$(run)"
+curl $API/v1/projects/tabby-hours/gate               # three directions + specimen images
+curl -X POST $API/v1/projects/tabby-hours/gate/answers -H 'content-type: application/json' -d '{"choice": 1}'
 
 # 3. run on. Stops at: the material gate — per image slot, and per invented fact
-curl -N -X POST $API/projects/tabby-hours/advance
-curl $API/projects/tabby-hours/gate
+curl -N "$API$(run)"
+curl $API/v1/projects/tabby-hours/gate
 
 # 4. upload your files FIRST, then answer the gate
-curl -X POST $API/projects/tabby-hours/assets/hero-1 -F file=@photo.jpg
-curl -X POST $API/projects/tabby-hours/owner-images -F file=@extra.jpg -F "caption=What is in the photo"
-curl -X POST $API/projects/tabby-hours/gate -H 'content-type: application/json' -d '{
+curl -X PUT $API/v1/projects/tabby-hours/assets/hero-1 -F file=@photo.jpg
+curl -X POST $API/v1/projects/tabby-hours/images -F file=@extra.jpg -F "caption=What is in the photo"
+curl -X POST $API/v1/projects/tabby-hours/gate/answers -H 'content-type: application/json' -d '{
   "assets":  {"nav-logo": "wordmark", "hero-1": "upload", "owner-1": "upload", "…": "…"},
   "content": {"about-2": "a real fact that replaces a drafted one"}
 }'
 
 # 5. build + verify (30-45 min). Stops at: preview
-curl -N -X POST $API/projects/tabby-hours/advance
-open $API/projects/tabby-hours/preview/
+curl -N "$API$(run)"
+open $API/projects/tabby-hours/preview/            # the preview is not under /v1
 ```
 
 Measured on that run: **$6.02** total (≈$1 references + design directions, ≈$5 agent build
@@ -311,7 +366,7 @@ Measured on that run: **$6.02** total (≈$1 references + design directions, ≈
 Rules the gates enforce (each is a `400` with a readable reason, not a silent default):
 
 - every image slot must be answered; a **logo** is `upload` or `wordmark`, never `skip`
-- `upload` needs the file posted first
+- `upload` needs the file put first
 - facts are saved **before** images are checked — if the image part fails, resend only
   `assets`, or the fact ids come back as "no such content ask" (known issue, §7)
 
@@ -325,49 +380,39 @@ deploy" for that.
 **Server:** Ubuntu, 4 vCPU / 8 GB RAM, ~40 GB disk (each project is 300–770 MB). Do §3.1
 to §3.5 on it as a normal user, with the repo cloned to e.g. `/srv/sparrow`.
 
-### 6.1 One origin, one login
+### 6.1 One public port: the console
 
-The console calls the API from the browser, and site previews are served by the API under
-`/projects/<id>/preview/` with that path baked in. The simplest safe layout is **one domain,
-Caddy in front of everything, a password on the whole site**:
+Only the console faces the internet. It signs people in (§2.1), and its server forwards
+the API (`/api/…`) and site previews (`/projects/<id>/preview/…`) to the office on
+`127.0.0.1` with the user's token. The office is never routed to from outside — not its
+API, not its docs.
 
 ```
-https://demo.example.com/            → frontend  127.0.0.1:3000
-https://demo.example.com/projects/…  → office    127.0.0.1:8000
-   (also /suggest, /interview, /health, /docs, /redoc, /openapi.json)
+https://demo.example.com/  → frontend  127.0.0.1:3000   (everything, including /api and previews)
+                                  └──► office  127.0.0.1:8000   from the console's server only
 ```
-
-One origin means the browser sends the login with API calls too, and the office's open
-CORS setting (`allow_origins=["*"]`) never matters. Do **not** put the API under a prefix
-like `/api` — the previews are built for `/projects/<id>/preview` exactly.
 
 `/etc/caddy/Caddyfile`:
 
 ```caddy
 demo.example.com {
-    basic_auth {
-        # generate the hash with:  caddy hash-password
-        reviewer $2a$14$REPLACE_WITH_HASH
-    }
-
-    @api path /projects* /suggest /interview /health /docs /redoc /openapi.json
-    handle @api {
-        reverse_proxy 127.0.0.1:8000 {
-            flush_interval -1        # stream SSE progress immediately
-        }
-    }
-    handle {
-        reverse_proxy 127.0.0.1:3000
+    reverse_proxy 127.0.0.1:3000 {
+        flush_interval -1        # stream SSE progress immediately
     }
 }
 ```
 
-Build the frontend against that origin (the URL is baked in at build time):
+No basic auth in front: Auth0 is the login. In the Auth0 application, add
+`https://demo.example.com/auth/callback` to the callback URLs and `https://demo.example.com`
+to the logout URLs, and set `APP_BASE_URL=https://demo.example.com` in `frontend/.env.local`.
 
 ```bash
 cd /srv/sparrow/frontend
-NEXT_PUBLIC_API_URL=https://demo.example.com pnpm build
+pnpm build
 ```
+
+Behind Cloudflare Tunnel instead of Caddy, point the tunnel at `http://127.0.0.1:3000` and
+open no ports at all.
 
 ### 6.2 Run the four processes as services
 
@@ -415,8 +460,11 @@ sudo ufw allow 22 && sudo ufw allow 80 && sudo ufw allow 443 && sudo ufw enable
   real safety net. Use keys made for the demo, and rotate them afterwards.
 - Leave `SPARROW_LOG_PROMPTS` empty, so prompts are not written to logs the API serves.
 
-What this does **not** give you (deliberately deferred until the product is finished): user
-accounts, JWT auth, rate limits, per-user spend caps. Basic auth in Caddy is the stand-in.
+Limits in the code (`backend/API.md` → *Limits*): per-IP and per-user request budgets, one
+run in flight per user, and a daily LLM spending cap per user — `SPARROW_DAILY_SPEND_USD`
+(default $15) and `SPARROW_MAX_PARALLEL_RUNS` (default 1) in `backend/.env`. The provider
+caps above still matter: image and video generation are not metered in dollars, so the
+daily cap does not count them. Grant `build:sites` only to people you trust with that.
 
 ### 6.4 Before shipping a frontend change
 
@@ -434,6 +482,76 @@ pnpm perf          # ~4 min: production build, JS budget, Lighthouse medians; ex
 
 `PERF_PROJECT=<id>` picks the project `/build` is measured on (default `tabby-hours`).
 What it checks and why, and the mistakes that already cost points: `frontend/AGENTS.md`.
+
+### 6.5 Two servers: office and workshop apart (recommended)
+
+The workshop runs code a model wrote, and an agent that browses the internet. Keep it on
+its own machine, so an escape from its jail finds **no keys, no projects but site copies,
+and no way into the rest of your cloud**. Oracle's free tier allows this at $0: split the
+ARM allowance (4 OCPU / 24 GB) into two VMs.
+
+```
+office  (2 OCPU / 12 GB): console :3000, office :8000 (loopback), gateway :8001 (private IP)
+                          provider keys, Auth0 secret, projects/        ← Cloudflare Tunnel
+workshop (2 OCPU / 12 GB): workshop :8100, bwrap jails, workshop-data/, ONE shared node_modules
+                          no keys, no public IP
+```
+
+**Oracle console, before installing anything**
+
+| Where | Setting | Why |
+|---|---|---|
+| Both instances → Instance metadata service | **Require IMDSv2 / disable legacy endpoints** | v1 answers a plain GET; v2 needs a header most injected `curl`s will not send |
+| Identity → Dynamic groups / Policies | **No dynamic group or policy for the workshop instance** | Its instance identity can then do nothing, even if read |
+| Workshop instance | **No public IP**; launch with no secrets in `user_data` (cloud-init) | Anyone who reaches the metadata service can read `user_data` |
+| VCN network security groups | office → workshop **tcp 8100**; workshop → office **tcp 8001**; nothing else between them | The office reaches the workshop API; the workshop reaches only the gateway |
+
+**Workshop server** (Ubuntu, as root once):
+
+```bash
+apt install -y bubblewrap iptables-persistent git curl
+curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt install -y nodejs
+useradd -m -s /bin/bash sparrow
+git clone <repo> /srv/sparrow && chown -R sparrow: /srv/sparrow
+sudo -u sparrow -i bash -c 'curl -LsSf https://astral.sh/uv/install.sh | sh'
+sudo -u sparrow -i bash -c 'cd /srv/sparrow/backend && ~/.local/bin/uv sync --frozen --extra workshop \
+  && ~/.local/bin/uv run playwright install chromium'
+/srv/sparrow/backend/.venv/bin/playwright install-deps chromium
+sudo -u sparrow -i bash -c 'cd /srv/sparrow/scaffold && npx -y pnpm@11.22.0 install --frozen-lockfile'
+
+mkdir -p /etc/sparrow && echo "GATEWAY_IP=<office private IP>" > /etc/sparrow/firewall.env
+# backend/workshop.env (owner sparrow, mode 600): WORKSHOP_TOKEN (same as the office's),
+# WORKSHOP_ROOT=/srv/sparrow/workshop-data, WORKSHOP_LLM_URL=http://<office private IP>:8001/llm/v1
+# optional: WORKSHOP_FORBIDDEN=<office private IP>:22,<office private IP>:8000
+cp /srv/sparrow/deploy/systemd/sparrow-workshop.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now sparrow-workshop
+journalctl -u sparrow-workshop -n 20     # must show:  workshop isolation: 169.254.169.254:80 blocked
+```
+
+`deploy/workshop-firewall.sh` applies to the `sparrow` user only: the internet stays open
+(the agent browses and its plugins call out), while the metadata service and the private
+network are refused, except the gateway port. DNS on Oracle lives at the metadata address,
+so port 53 there stays allowed. The unit runs the script as root on every start, and
+`WORKSHOP_REQUIRE_ISOLATION=1` makes the workshop **refuse to start** unless every forbidden
+address is unreachable from inside a jail (`backend/src/sparrow/workshop/isolation.py`), so a
+firewall that was lost or never applied fails loudly instead of silently.
+
+**Office server**: §6.2 for the office and console (`deploy/systemd/sparrow-office.service`,
+`sparrow-console.service`), plus the gateway on the private address
+(`deploy/systemd/sparrow-gateway.service`, with `OFFICE_PRIVATE_IP=` in
+`/etc/sparrow/office.env`). In `backend/.env`: `WORKSHOP_URL=http://<workshop private IP>:8100`.
+No Node or `node_modules` on this machine: under the agent builder the office never builds.
+
+**Prove it** after the first start, from inside a jail on the workshop server:
+
+```bash
+sudo -u sparrow -i bash -c 'cd /srv/sparrow/backend && ~/.local/bin/uv run --extra workshop python -c "
+from sparrow.workshop.config import WorkshopConfig; from sparrow.workshop import isolation
+[print(f.line()) for f in isolation.check(WorkshopConfig.load())]"'
+```
+
+Every line must say `blocked`. Then run one site end to end: a build that finishes proves
+the gateway is reachable and the internet is not cut off.
 
 ---
 

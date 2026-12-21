@@ -1,0 +1,225 @@
+"""How much any one caller may ask for, and how much any one user may spend.
+
+The risk this exists for is money, not load: one signed-in user with
+`build:sites` pressing "go" in a loop spends $8–13 a run. So there are three
+layers, cheapest first:
+
+1. **Per-IP, before sign-in is checked.** A ceiling on raw requests, so a
+   flood of junk tokens costs a dictionary lookup rather than a signature
+   check each.
+2. **Per-user request budgets**, by what the request does: reading is cheap,
+   writing less so, and a request that calls a model (a run, a studio turn, a
+   brief, suggestions) has a budget per hour.
+3. **Per-user money**: at most N runs in flight at once, and a daily spending
+   cap counted from the project logs — so it survives a restart, and a run
+   that crosses it mid-way is stopped at its next event.
+
+Counters live in this process's memory: right for the single-server demo
+(one uvicorn worker), and the first thing that moves to Redis when there is
+more than one. The spending cap does not depend on them — it is read from
+disk.
+
+Every refusal is a 429 with `Retry-After`, so a client knows when to try
+again rather than guessing.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from pathlib import Path
+
+from fastapi import HTTPException
+
+
+@dataclass(frozen=True)
+class Budget:
+    name: str
+    limit: int
+    window: float      # seconds
+
+
+# What a request costs, by what it does. Checked in order; the first match
+# decides. `method` None matches any method.
+_MODEL_CALLS: list[tuple[str | None, re.Pattern, Budget]] = [
+    # Starts or continues paid pipeline work, or an agent turn: the expensive ones.
+    ("POST", re.compile(r"^/v1/projects/[^/]+/runs$"), Budget("runs", 10, 3600)),
+    ("POST", re.compile(r"^/v1/projects/[^/]+/studio/turns$"), Budget("runs", 10, 3600)),
+    ("POST", re.compile(r"^/v1/projects/[^/]+/followups$"), Budget("runs", 10, 3600)),
+    # One model call each, cents not dollars.
+    ("POST", re.compile(r"^/v1/briefs$"), Budget("briefs", 30, 3600)),
+    ("GET", re.compile(r"^/v1/projects/[^/]+/studio/suggestions$"), Budget("briefs", 30, 3600)),
+    # Autocomplete while typing (debounced by the console), on the cheapest tier.
+    ("POST", re.compile(r"^/v1/suggestions$"), Budget("suggest", 240, 3600)),
+]
+_READ = Budget("read", 240, 60)
+_WRITE = Budget("write", 60, 60)
+# Before sign-in: generous enough for a console page load (a few dozen
+# requests), small enough that a junk-token flood stops at the door.
+_PER_IP = Budget("ip", 600, 60)
+
+
+def budget_for(method: str, path: str) -> Budget:
+    for m, pattern, budget in _MODEL_CALLS:
+        if (m is None or m == method) and pattern.match(path):
+            return budget
+    return _READ if method in ("GET", "HEAD") else _WRITE
+
+
+class Window:
+    """Sliding-window counters: the timestamps of recent hits, per key.
+
+    Sliding rather than fixed so a client cannot spend a budget at 11:59 and
+    again at 12:00. Memory is bounded by the limits themselves: a key holds at
+    most `limit` timestamps.
+    """
+
+    def __init__(self) -> None:
+        self._hits: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def hit(self, key: str, budget: Budget, now: float | None = None) -> float | None:
+        """Count one request. None if it is allowed; otherwise how many seconds
+        until the oldest hit in the window expires and one more would be."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            q = self._hits[(budget.name, key)]
+            while q and q[0] <= now - budget.window:
+                q.popleft()
+            if len(q) >= budget.limit:
+                return max(1.0, q[0] + budget.window - now)
+            q.append(now)
+            return None
+
+    def clear(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+WINDOW = Window()
+
+
+def too_many(budget: Budget, retry_after: float, detail: str) -> HTTPException:
+    return HTTPException(429, detail, headers={
+        "Retry-After": str(int(retry_after + 0.999)),
+        # The IETF RateLimit header fields (draft), so a client can show "try
+        # again in 40 s" without parsing prose.
+        "RateLimit-Limit": str(budget.limit),
+        "RateLimit-Remaining": "0",
+        "RateLimit-Reset": str(int(retry_after + 0.999)),
+    })
+
+
+def check_ip(ip: str) -> None:
+    wait = WINDOW.hit(ip, _PER_IP)
+    if wait is not None:
+        raise too_many(_PER_IP, wait, "too many requests from this address — slow down")
+
+
+def check_user(sub: str, method: str, path: str) -> None:
+    budget = budget_for(method, path)
+    wait = WINDOW.hit(sub, budget)
+    if wait is None:
+        return
+    what = {"runs": "runs and studio edits", "briefs": "model-written briefs and suggestions",
+            "suggest": "autocomplete suggestions", "read": "requests", "write": "changes"}
+    per = "hour" if budget.window >= 3600 else "minute"
+    raise too_many(budget, wait, f"limit reached: {budget.limit} {what[budget.name]} per "
+                                 f"{per} — try again in {int(wait + 0.999)} s")
+
+
+# ── money ───────────────────────────────────────────────────────────────────
+
+def daily_cap() -> float:
+    """Dollars per user per rolling 24 hours. 0 turns the cap off."""
+    try:
+        return max(0.0, float(os.environ.get("SPARROW_DAILY_SPEND_USD", "15")))
+    except ValueError:
+        return 15.0
+
+
+def max_parallel_runs() -> int:
+    try:
+        return max(1, int(os.environ.get("SPARROW_MAX_PARALLEL_RUNS", "1")))
+    except ValueError:
+        return 1
+
+
+DAY = 24 * 3600
+
+
+def spent_since(project_dirs: list[Path], since: float) -> float:
+    """What these projects' model calls cost since `since` (a Unix time), from
+    their logs. Read from disk, not memory, so the cap survives a restart.
+
+    Image and video generation are not metered in dollars (OVERVIEW.md), so
+    they do not count: this is the LLM spend, the part that scales with use.
+    """
+    total = 0.0
+    for d in project_dirs:
+        log = d / "logs" / "run.jsonl"
+        try:
+            lines = log.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if '"cost"' not in line:            # most lines are HTTP: skip unparsed
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            # The agent's summary line ("agent: 21 model call(s), …") copies the
+            # cost of calls the gateway already logged. Every agent call is in
+            # the gateway's usage log (`gateway_spent_since`), including the
+            # studio turns no run log ever sees — so the agent is counted there,
+            # once, and its summaries here are skipped.
+            if isinstance(ev.get("data"), dict) and "usage" in ev["data"]:
+                continue
+            cost = ev.get("cost")
+            if isinstance(cost, (int, float)) and cost > 0 and float(ev.get("ts", 0)) >= since:
+                total += float(cost)
+    return total
+
+
+def gateway_spent_since(usage_log: Path, pids: set[str], since: float) -> float:
+    """What the studio agent's model calls cost these projects since `since`.
+
+    Every agent call goes through the gateway, which records it in its own
+    usage log (`gateway.USAGE_LOG`). Run logs see only a summary of the calls
+    made during a pipeline build, and nothing of studio turns: on one real site
+    they held $23.80 of the $31.57 the gateway had billed. So the agent is
+    counted here, in full, and `spent_since` skips those summaries.
+    """
+    total = 0.0
+    try:
+        lines = usage_log.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0.0
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):        # a stray scalar line must not stop the count
+            continue
+        cost = row.get("cost")
+        if (row.get("pid") in pids and isinstance(cost, (int, float)) and cost > 0
+                and float(row.get("ts", 0)) >= since):
+            total += float(cost)
+    return total
+
+
+def check_spend(spent_today: float) -> None:
+    cap = daily_cap()
+    if cap and spent_today >= cap:
+        raise HTTPException(429, f"daily spending limit reached: ${spent_today:.2f} of "
+                                 f"${cap:.2f} in the last 24 hours. It frees up as "
+                                 "yesterday's runs age out of the window.",
+                            headers={"Retry-After": "3600"})

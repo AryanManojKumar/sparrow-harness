@@ -401,25 +401,86 @@ def test_generate_asset_refuses_kinds_outside_the_caps_without_calling_the_provi
     assert err and "not allowed" in text
 
 
-def test_generate_asset_saves_through_the_workshop(monkeypatch):
+class _FakeWorkshop:
+    puts: list = []
+
+    def put_asset(self, pid, name, data, replace=False):
+        type(self).puts.append((pid, name, data, replace))
+        return {"path": f"public/assets/{name}", "src": f"/projects/{pid}/preview/assets/{name}"}
+
+
+def test_generate_asset_reserves_a_placeholder_then_replaces_it(monkeypatch):
+    """The agent gets the src at once, against a placeholder of the final size;
+    the real image lands at the same name, replacing it."""
+    import io
+
+    from PIL import Image
+
     from sparrow import eleven
     from sparrow.workshop import client as wclient
-    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
-    monkeypatch.setattr(eleven, "generate", lambda prompt, shape: png)
-    saved = {}
-
-    class FakeWorkshop:
-        def put_asset(self, pid, name, data):
-            saved.update(pid=pid, name=name, data=data)
-            return {"path": f"public/assets/{name}", "src": f"/projects/{pid}/preview/assets/{name}"}
-
-    monkeypatch.setattr(wclient, "Workshop", FakeWorkshop)
+    real = io.BytesIO()
+    Image.new("RGB", (8, 8), (10, 120, 40)).save(real, "PNG")
+    monkeypatch.setattr(eleven, "generate", lambda prompt, shape: real.getvalue())
+    monkeypatch.setattr(wclient, "Workshop", _FakeWorkshop)
+    _FakeWorkshop.puts = []
     text, err = gateway.generate_asset("site-1", "iv", {
         "kind": "image", "prompt": "a sunlit desk with a notebook", "shape": "wide",
-        "filename": "Pricing Hero!"})
+        "filename": "Pricing Hero!"}, wait=True)
     assert not err
-    assert saved == {"pid": "site-1", "name": "pricing-hero.png", "data": png}
+    (pid, name, placeholder, replace), final = _FakeWorkshop.puts
+    assert (pid, name, replace) == ("site-1", "pricing-hero.png", False)
+    with Image.open(io.BytesIO(placeholder)) as im:
+        assert im.size == (1536, 1024), "the final size, so the layout does not shift"
+        assert im.getcolors(maxcolors=1) is not None, "one flat colour: recognisably a stand-in"
+    assert final == ("site-1", "pricing-hero.png", real.getvalue(), True)
     assert 'src="/projects/site-1/preview/assets/pricing-hero.png"' in text
+    assert "Do not wait" in text
+
+
+def test_generate_asset_answers_before_the_provider_finishes(monkeypatch):
+    import threading
+
+    from sparrow import eleven
+    from sparrow.workshop import client as wclient
+    release = threading.Event()
+    monkeypatch.setattr(eleven, "motion",
+                        lambda prompt, shape: release.wait(5) and b"\x00\x00\x00\x18ftypisom")
+    monkeypatch.setattr(wclient, "Workshop", _FakeWorkshop)
+    _FakeWorkshop.puts = []
+    text, err = gateway.generate_asset("site-1", "iv", {
+        "kind": "video", "prompt": "mist moving over the coffee hills", "shape": "wide",
+        "filename": "hero-motion"})
+    assert not err and "poster" in text
+    assert [p[1] for p in _FakeWorkshop.puts] == ["hero-motion.mp4"], \
+        "reserved before the video exists — the agent is not kept waiting"
+    release.set()
+
+
+def test_a_failed_generation_leaves_the_placeholder(monkeypatch):
+    from sparrow import eleven
+    from sparrow.workshop import client as wclient
+
+    def boom(prompt, shape):
+        raise RuntimeError("Azure returned an empty completion.")
+
+    monkeypatch.setattr(eleven, "generate", boom)
+    monkeypatch.setattr(wclient, "Workshop", _FakeWorkshop)
+    _FakeWorkshop.puts = []
+    text, err = gateway.generate_asset("site-1", "iv", {
+        "kind": "image", "prompt": "a veranda facing misty hills", "shape": "square",
+        "filename": "veranda"}, wait=True)
+    assert not err, "the agent already has its src; the failure is logged, not thrown at it"
+    assert len(_FakeWorkshop.puts) == 1, "nothing replaced the placeholder"
+
+
+def test_a_late_asset_reaches_the_built_export_too(tmp_path):
+    proj = store.project(tmp_path / "root", "site-1")
+    store.import_workspace(proj, store.pack(_site(tmp_path)))
+    (proj.export / "assets").mkdir(parents=True)              # a build already ran
+    store.save_asset(proj, "hero.png", b"placeholder")
+    store.save_asset(proj, "hero.png", b"the real image", replace=True)
+    assert (proj.workspace / "public/assets/hero.png").read_bytes() == b"the real image"
+    assert (proj.export / "assets/hero.png").read_bytes() == b"the real image"
 
 
 def test_save_asset_never_overwrites_and_rejects_bad_names(tmp_path):
@@ -453,6 +514,9 @@ def _studio_with_a_busy_agent(tmp_path, monkeypatch):
 
     class Harness:
         client = None
+
+        def start_session(self, name):
+            return Session()
 
         def close(self):
             closed.set()

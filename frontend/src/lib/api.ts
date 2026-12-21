@@ -3,12 +3,34 @@
  *
  * A run is not request/response: it takes minutes and stops twice for a human
  * (three gates minus the brief gate, which this flow always clears up front
- * by supplying a brief at creation time). `advance()` streams SSE for one leg
- * of the run — from wherever it's paused to the next gate, the end, or a
- * failure — and the caller re-invokes it after answering a gate to resume.
+ * by supplying a brief at creation time). `advance()` starts one leg of the
+ * run — from wherever it's paused to the next gate, the end, or a failure —
+ * and streams its events; the caller re-invokes it after answering a gate.
  */
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+/** This origin's forwarding route (src/app/api, src/lib/office.ts). The browser
+ *  never calls the office API itself and never holds a token: its session
+ *  cookie rides along, and the console's server adds the token. */
+const API_URL = "/api";
+/** Every API route is versioned. The preview is not: its path is compiled
+ *  into each built site, so it stays at `/projects/{id}/preview/`. */
+const V1 = `${API_URL}/v1`;
+
+/** `fetch`, plus the one place a lapsed session is handled: a 401 means the
+ *  sign-in expired, so the whole page goes to the login screen and comes back
+ *  here afterwards. Screens never handle a 401 themselves. */
+async function call(input: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(input, init);
+  if (res.status === 401 && typeof window !== "undefined") {
+    // A full page load, on purpose: /auth/login is Auth0's route, served by
+    // the proxy, not a Next page — a client-side router push would never
+    // reach it. Absolute, so it cannot be mistaken for an app route.
+    const login = new URL("/auth/login", window.location.origin);
+    login.searchParams.set("returnTo", `${window.location.pathname}${window.location.search}`);
+    window.location.assign(login.toString());
+  }
+  return res;
+}
 
 export type Brief = {
   /** The one fact every section must agree on — without it the builders each
@@ -38,8 +60,22 @@ async function asJson<T>(res: Response, what: string): Promise<T> {
   return res.json();
 }
 
+/** The reason from an error response. Every API error is an RFC 9457 problem
+ *  whose `detail` is a string; a body that is not JSON (a proxy's HTML error
+ *  page) is its own detail. */
+async function errorDetail(res: Response, what: string): Promise<Error> {
+  const body = await res.text().catch(() => "");
+  let detail: unknown = body;
+  try {
+    detail = JSON.parse(body).detail ?? body;
+  } catch {
+    // Not JSON: the raw body is the detail.
+  }
+  return new Error(String(detail).slice(0, 300) || `${what} failed (${res.status})`);
+}
+
 export function interview(prompt: string): Promise<InterviewResult> {
-  return fetch(`${API_URL}/interview`, {
+  return call(`${V1}/briefs`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ prompt }),
@@ -52,7 +88,7 @@ export function createProject(input: {
   constraints: string[];
   urls: string[];
 }): Promise<{ project_id: string; stage: string }> {
-  return fetch(`${API_URL}/projects`, {
+  return call(`${V1}/projects`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -84,18 +120,19 @@ export type RunEvent = {
 
 /**
  * Drives one leg of a run: from wherever it's paused to the next gate, the
- * end, or a failure. POST + a hand-rolled SSE reader, not EventSource —
- * EventSource is GET-only and this endpoint is a POST.
+ * end, or a failure. Starting a run returns its URL; its events are read from
+ * that run by id, not from "whatever is running" — a leg can reach its gate
+ * before the GET arrives, and by id it still replays in full. If a run was
+ * already in flight the server returns that one, so nothing is billed twice.
  */
 export async function advance(
   projectId: string,
   onEvent: (e: RunEvent) => void,
   signal?: AbortSignal
 ): Promise<void> {
-  const res = await fetch(`${API_URL}/projects/${projectId}/advance`, {
-    method: "POST",
-    signal,
-  });
+  const started = await call(`${V1}/projects/${projectId}/runs`, { method: "POST", signal });
+  const run = await asJson<{ links: { events: string } }>(started, "advance");
+  const res = await call(`${API_URL}${run.links.events}`, { signal });
   return readEvents(res, "advance", onEvent);
 }
 
@@ -111,7 +148,7 @@ export async function follow(
   onEvent: (e: RunEvent) => void,
   signal?: AbortSignal
 ): Promise<void> {
-  const res = await fetch(`${API_URL}/projects/${projectId}/events`, { signal });
+  const res = await call(`${V1}/projects/${projectId}/runs/current/events`, { signal });
   return readEvents(res, "follow", onEvent);
 }
 
@@ -121,7 +158,7 @@ export async function follow(
  * stage up again. The stream the caller is reading ends with a "stopped" event.
  */
 export async function stopRun(projectId: string): Promise<void> {
-  const res = await fetch(`${API_URL}/projects/${projectId}/stop`, { method: "POST" });
+  const res = await call(`${V1}/projects/${projectId}/runs/current`, { method: "DELETE" });
   if (!res.ok && res.status !== 409) {
     throw new Error(`stop failed (${res.status})`);
   }
@@ -183,8 +220,8 @@ export type GateChoice = {
   field?: string;
   /** Uploads only: the human-readable list of formats this slot takes. */
   accepts?: string;
-  /** Uploads only: where the file goes. */
-  post_file_to?: string;
+  /** Uploads only: where the file goes, with PUT. */
+  put_file_to?: string;
 };
 
 /** Every kind of thing the material gate can ask about. `logo` and `video`
@@ -236,7 +273,7 @@ export type AssetPlanEntry = {
 
 /** The plan, before or after the gate. 404s until the run has one. */
 export function getAssetPlan(projectId: string): Promise<AssetPlanEntry[]> {
-  return fetch(`${API_URL}/projects/${projectId}/assets`)
+  return call(`${V1}/projects/${projectId}/assets`)
     .then((r) => (r.ok ? r.json() : []))
     .catch(() => []);
 }
@@ -244,7 +281,7 @@ export function getAssetPlan(projectId: string): Promise<AssetPlanEntry[]> {
 /** Where a produced asset can be fetched from, the moment it exists —
  *  before BUILD has written the export that `/preview/` serves from. */
 export function producedFileUrl(projectId: string, path: string): string {
-  return `${API_URL}/projects/${projectId}/files/${path}`;
+  return `${V1}/projects/${projectId}/files/${path}`;
 }
 
 /** An asset the run actually produced, as recorded on the blackboard.
@@ -274,7 +311,7 @@ export function assetUrl(path: string): string {
 }
 
 export function getGate(projectId: string): Promise<GateInfo> {
-  return fetch(`${API_URL}/projects/${projectId}/gate`).then((r) => asJson(r, "gate"));
+  return call(`${V1}/projects/${projectId}/gate`).then((r) => asJson(r, "gate"));
 }
 
 export type Direction = {
@@ -286,7 +323,7 @@ export type Direction = {
 };
 
 export function getDirections(projectId: string): Promise<Direction[]> {
-  return fetch(`${API_URL}/projects/${projectId}/directions`).then((r) => asJson(r, "directions"));
+  return call(`${V1}/projects/${projectId}/directions`).then((r) => asJson(r, "directions"));
 }
 
 /** One answer to whichever gate is open. Which fields matter depends on the
@@ -304,7 +341,7 @@ export function answerGate(
   projectId: string,
   payload: GateAnswer
 ): Promise<{ stage: string; decisions?: Record<string, string>; content_answered?: number }> {
-  return fetch(`${API_URL}/projects/${projectId}/gate`, {
+  return call(`${V1}/projects/${projectId}/gate/answers`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -318,23 +355,25 @@ export function uploadAsset(
 ): Promise<{ asset_id: string; stored: string; bytes: number }> {
   const formData = new FormData();
   formData.append("file", file);
-  return fetch(`${API_URL}/projects/${projectId}/assets/${assetId}`, {
-    method: "POST",
+  return call(`${V1}/projects/${projectId}/assets/${assetId}`, {
+    method: "PUT",
     body: formData,
   }).then((r) => asJson(r, "upload asset"));
 }
 
 /**
- * The preview as the console's own origin serves it (next.config proxies it to
- * the API). Same-origin is what lets the preview's address bar follow the page
- * the owner navigates to inside the site.
+ * The preview as the console's own origin serves it (a route that forwards
+ * to the API with the owner's token). Same-origin is what lets the preview's
+ * address bar follow the page the owner navigates to inside the site.
  */
 export function sitePreviewUrl(projectId: string): string {
   return `/projects/${projectId}/preview/`;
 }
 
+/** The same address: there is only one way to reach a preview now, through
+ *  this origin, so a link opened in a new tab carries the session too. */
 export function previewUrl(projectId: string): string {
-  return `${API_URL}/projects/${projectId}/preview/`;
+  return sitePreviewUrl(projectId);
 }
 
 /**
@@ -343,7 +382,7 @@ export function previewUrl(projectId: string): string {
  * whole live site and costs a page load every time it is mounted.
  */
 export function thumbUrl(projectId: string): string {
-  return `${API_URL}/projects/${projectId}/thumb`;
+  return `${V1}/projects/${projectId}/thumb`;
 }
 
 /** One section's capture from the last verify pass. */
@@ -353,7 +392,7 @@ export function sectionShotUrl(
   device: "desktop" | "mobile" = "desktop"
 ): string {
   const n = String(index).padStart(2, "0");
-  return `${API_URL}/projects/${projectId}/shots/sections/${device}-s${n}.png`;
+  return `${V1}/projects/${projectId}/shots/sections/${device}-s${n}.png`;
 }
 
 /** Filesystem-safe, human-readable project id derived from the prompt. */
@@ -399,9 +438,23 @@ export type ProjectSummary = {
   updated_at?: number;
 };
 
-/** Already sorted newest-first by the API — render in the order given. */
-export function listProjects(): Promise<ProjectSummary[]> {
-  return fetch(`${API_URL}/projects`).then((r) => asJson(r, "list projects"));
+type ProjectPage = { items: ProjectSummary[]; next_cursor: string | null };
+
+/** Every project, newest first as the API sorts them — render in that order.
+ *  The API pages; the home screen shows all, so this follows the cursor. The
+ *  page cap stops a server that keeps returning a cursor from looping forever. */
+export async function listProjects(): Promise<ProjectSummary[]> {
+  const all: ProjectSummary[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < 50; page++) {
+    const after: string = cursor ? `&cursor=${encodeURIComponent(cursor)}` : "";
+    const res = await call(`${V1}/projects?limit=200${after}`);
+    const body: ProjectPage = await asJson<ProjectPage>(res, "list projects");
+    all.push(...body.items);
+    cursor = body.next_cursor;
+    if (!cursor) break;
+  }
+  return all;
 }
 
 /**
@@ -440,6 +493,8 @@ export type ProjectDetail = {
   advancing?: boolean;
   /** Handed to the studio; the pipeline no longer runs on it. */
   in_studio?: boolean;
+  /** A built site exists to preview (or the studio holds it). */
+  has_preview?: boolean;
   spent: number;
   awaiting_gate: string | null;
   blackboard: {
@@ -465,7 +520,7 @@ export function getMadeAssets(projectId: string): Promise<BlackboardAsset[]> {
 }
 
 export function getProject(projectId: string): Promise<ProjectDetail> {
-  return fetch(`${API_URL}/projects/${projectId}`).then((r) => asJson(r, "project"));
+  return call(`${V1}/projects/${projectId}`).then((r) => asJson(r, "project"));
 }
 
 /** A stage id like "gate:design" means a human is blocking the run. */
@@ -510,22 +565,13 @@ export async function studioTurn(
   onEvent: (e: StudioEvent) => void,
   signal?: AbortSignal
 ): Promise<void> {
-  const res = await fetch(`${API_URL}/projects/${projectId}/studio/turns`, {
+  const res = await call(`${V1}/projects/${projectId}/studio/turns`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ message }),
     signal,
   });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let detail = body;
-    try {
-      detail = JSON.parse(body).detail ?? body;
-    } catch {
-      // not JSON (a proxy's HTML error page): the raw body is the detail
-    }
-    throw new Error(String(detail).slice(0, 300) || `studio failed (${res.status})`);
-  }
+  if (!res.ok) throw await errorDetail(res, "studio");
   return readEvents<StudioEvent>(res, "studio", onEvent);
 }
 
@@ -539,7 +585,7 @@ export type Followups = {
 };
 
 export async function getFollowups(projectId: string): Promise<Followups> {
-  const res = await fetch(`${API_URL}/projects/${projectId}/followups`);
+  const res = await call(`${V1}/projects/${projectId}/followups`);
   return asJson<Followups>(res, "follow-ups");
 }
 
@@ -551,22 +597,13 @@ export async function answerFollowups(
   onEvent: (e: StudioEvent) => void,
   signal?: AbortSignal
 ): Promise<void> {
-  const res = await fetch(`${API_URL}/projects/${projectId}/followups`, {
+  const res = await call(`${V1}/projects/${projectId}/followups`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ assets: payload.assets ?? {}, content: payload.content ?? {} }),
     signal,
   });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    let detail = body;
-    try {
-      detail = JSON.parse(body).detail ?? body;
-    } catch {
-      // Not JSON: the raw body is the detail.
-    }
-    throw new Error(String(detail).slice(0, 300) || `follow-ups failed (${res.status})`);
-  }
+  if (!res.ok) throw await errorDetail(res, "follow-ups");
   return readEvents<StudioEvent>(res, "follow-ups", onEvent);
 }
 
@@ -579,29 +616,31 @@ export type StudioIdeas = {
 };
 
 export async function getStudioSuggestions(projectId: string): Promise<StudioIdeas> {
-  const res = await fetch(`${API_URL}/projects/${projectId}/studio/suggestions`);
+  const res = await call(`${V1}/projects/${projectId}/studio/suggestions`);
   return asJson<StudioIdeas>(res, "suggestions");
 }
 
 export async function getStudioCheckpoints(projectId: string): Promise<StudioCheckpoint[]> {
-  const res = await fetch(`${API_URL}/projects/${projectId}/studio/checkpoints`);
+  const res = await call(`${V1}/projects/${projectId}/studio/checkpoints`);
   return asJson(res, "checkpoints");
 }
 
-export async function studioUndo(projectId: string): Promise<void> {
-  const res = await fetch(`${API_URL}/projects/${projectId}/studio/undo`, { method: "POST" });
-  await asJson(res, "undo");
+/** Undo is a restore of the version before the latest — `previous`. */
+export function studioUndo(projectId: string): Promise<void> {
+  return studioRestore(projectId, "previous");
 }
 
 export async function studioRestore(projectId: string, checkpoint: string): Promise<void> {
-  const res = await fetch(`${API_URL}/projects/${projectId}/studio/restore/${checkpoint}`, {
+  const res = await call(`${V1}/projects/${projectId}/studio/restores`, {
     method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ checkpoint_id: checkpoint }),
   });
-  await asJson(res, "restore");
+  await asJson(res, checkpoint === "previous" ? "undo" : "restore");
 }
 
 /** The site's pages as paths under the preview: ["/", "/pricing/"]. */
 export async function getSitePages(projectId: string): Promise<string[]> {
-  const res = await fetch(`${API_URL}/projects/${projectId}/studio/pages`);
+  const res = await call(`${V1}/projects/${projectId}/studio/pages`);
   return asJson(res, "pages");
 }

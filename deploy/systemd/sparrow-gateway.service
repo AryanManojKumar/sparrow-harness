@@ -1,0 +1,23 @@
+# OFFICE server. Swaps the agent's short-lived project token for the real provider
+# key. The one office port the workshop may reach. Install: RUNNING.md §6.5.
+[Unit]
+Description=Sparrow LLM gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sparrow
+Group=sparrow
+WorkingDirectory=/srv/sparrow/backend
+Environment=PYTHONUTF8=1
+# Bound to the PRIVATE address only: reachable from the workshop server across
+# the VCN, never from the internet. Set OFFICE_PRIVATE_IP in this file.
+EnvironmentFile=/etc/sparrow/office.env
+ExecStart=/bin/sh -c 'exec /home/sparrow/.local/bin/uv run --frozen uvicorn sparrow.gateway:app --host "$OFFICE_PRIVATE_IP" --port 8001'
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

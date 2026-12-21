@@ -73,5 +73,5 @@ def test_the_listing_reports_the_same_stage_the_run_resumes_at(env):
     _export(d)
     api._RUNS.clear()
     c = TestClient(api.app)
-    row = next(r for r in c.get("/projects").json() if r["project_id"] == "p1")
+    row = next(r for r in c.get("/v1/projects").json()["items"] if r["project_id"] == "p1")
     assert row["stage"] == api._run_for("p1").stage.value == "gate:preview"

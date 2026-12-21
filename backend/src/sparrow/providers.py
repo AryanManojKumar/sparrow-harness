@@ -467,8 +467,15 @@ class OpenAIProvider:
         )
 
 
-AZURE_APIM_DEFAULT_BASE = (
-    "https://voiceowl-non-prod-ai-apim-gateway-southindia.azure-api.net/southindia/openai/v1")
+def azure_base() -> str:
+    """The APIM gateway's OpenAI-compatible base URL, from AZURE_APIM_BASE_URL.
+
+    No default: the address was a company gateway hard-coded in a public repo.
+    """
+    base = os.environ.get("AZURE_APIM_BASE_URL", "").strip()
+    if not base:
+        raise RuntimeError("AZURE_APIM_BASE_URL is not set (see backend/.env.example)")
+    return base
 
 
 def azure_headers(key: str) -> dict[str, str]:
@@ -506,7 +513,7 @@ class AzureAPIMProvider(OpenAIProvider):
         key = os.environ.get("AZURE_APIM_KEY")
         if not key:
             raise RuntimeError("AZURE_APIM_KEY is not set")
-        base = os.environ.get("AZURE_APIM_BASE_URL", AZURE_APIM_DEFAULT_BASE)
+        base = azure_base()
         # api_key is required by the SDK constructor and ignored by the gateway,
         # which reads the header below. Sending the real key in both is harmless
         # and means a misconfigured base_url fails loudly rather than leaking it
