@@ -28,6 +28,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -165,7 +166,47 @@ def emit(ev: Event, *, console: str | None = None) -> Event:
         _append(ROOT / "projects" / ev.project / "logs" / "run.jsonl", line)
     if console is not None:
         _console.info(console)
+    try:
+        _alert(ev)
+    except Exception:  # noqa: BLE001 — alerting must never break logging
+        pass
     return ev
+
+
+_ID_IN_PATH = re.compile(r"(/projects/)[^/]+")
+
+
+def _alert(ev: Event) -> None:
+    """The events a person should hear about, as they are written.
+
+    Here and nowhere else, so nothing can log an error without it counting:
+    a failed model call, an exception, a 5xx, a failed run stage, a browser
+    crash. See `alerts` for grouping and thresholds.
+    """
+    from sparrow import alerts
+
+    where = f"project {ev.project}" if ev.project and ev.project != "_api" else "no project"
+    ctx = f"{where} · trace {ev.trace_id or '-'}"
+    if ev.kind == "error" and "error" in ev.data and "model" in ev.data:
+        # One failed call is a retry; three in ten minutes is an outage.
+        alerts.notify(f"provider:{ev.data['model']}", f"Model calls failing: {ev.data['model']}",
+                      f"{ev.message}\n{ev.data['error']}\n{ctx}", at=3, within=600)
+    elif ev.kind == "error":
+        sig = re.sub(r"\d+", "#", ev.message.split("\n", 1)[0])[:160]
+        alerts.notify(f"error:{sig}", f"Error: {ev.message[:150]}",
+                      f"{ctx}\n{ev.data.get('traceback', '')}")
+    elif ev.kind == "client_error":
+        sig = re.sub(r"\d+", "#", ev.message)[:160]
+        alerts.notify(f"client:{sig}", f"Browser error: {ev.message[:150]}",
+                      f"{ev.data.get('url', '')}\n{ev.data.get('stack', '')}\n{ctx}")
+    elif ev.kind == "http" and ev.message.rsplit(" ", 1)[-1].isdigit() \
+            and int(ev.message.rsplit(" ", 1)[-1]) >= 500:
+        method_path = _ID_IN_PATH.sub(r"\1{id}", ev.message.rsplit(" ", 1)[0])
+        alerts.notify(f"5xx:{method_path}", f"Server error: {ev.message}",
+                      f"{ctx} · {ev.duration_ms} ms")
+    elif ev.kind == "stage" and ev.data.get("outcome") == "failed":
+        alerts.notify(f"failed:{ev.project}:{ev.stage}",
+                      f"Run failed at {ev.stage}: {ev.project}", f"{ev.message}\n{ctx}")
 
 
 # ------------------------------------------------------------------ helpers
@@ -247,10 +288,20 @@ def log_media(
 
 
 def log_stage(name: str, kind: str, message: str, cost: float = 0.0, **data: Any) -> Event:
+    # The outcome is recorded only when it is a failure: that is what alerts
+    # and reports look for, and every other stage line stays as it was.
+    if kind == "failed":
+        data = {**data, "outcome": "failed"}
     return emit(Event(time.time(), "stage", message, stage=name, cost=cost or None,
                       data=data),
                 console=f"  {kind:<9} {name:<14} {message}"
                         + (f"  ${cost:.4f}" if cost else ""))
+
+
+def log_client_error(message: str, **data: Any) -> Event:
+    """A crash in someone's browser, reported by the console."""
+    return emit(Event(time.time(), "client_error", message[:500], data=data),
+                console=f"  BROWSER   {message[:200]}")
 
 
 def log_http(method: str, path: str, status: int, duration_ms: int, **data: Any) -> Event:
@@ -260,8 +311,12 @@ def log_http(method: str, path: str, status: int, duration_ms: int, **data: Any)
 
 
 def log_error(where: str, exc: BaseException, **data: Any) -> Event:
+    # The traceback, not just the message: "KeyError: 'id'" alone says nothing
+    # about where. Capped — a recursion error's traceback is megabytes.
+    import traceback
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     return emit(Event(time.time(), "error", f"{where}: {type(exc).__name__}: {exc}",
-                      data=data),
+                      data={**data, "traceback": tb[-4000:]}),
                 console=f"  ERROR     {where}: {type(exc).__name__}: {exc}")
 
 

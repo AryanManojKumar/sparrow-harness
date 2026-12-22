@@ -34,6 +34,19 @@ def _logs_in_tmp(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_alerts_sent(monkeypatch):
+    """`api` loads backend/.env on import, webhook included — so without this
+    every test that logs an error would post to the real Discord channel.
+    Alert windows are process memory too, so each test starts with none."""
+    from sparrow import alerts
+    monkeypatch.delenv("SPARROW_ALERT_WEBHOOK", raising=False)
+    monkeypatch.setattr(alerts, "_post", lambda url, content: None)
+    alerts.reset()
+    yield
+    alerts.reset()
+
+
+@pytest.fixture(autouse=True)
 def _fresh_limits():
     """Rate-limit counters are process memory, and the whole suite runs as one
     local user from one address — without this, the suite would hit its own

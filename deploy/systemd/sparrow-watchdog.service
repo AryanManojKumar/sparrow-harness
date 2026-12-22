@@ -1,0 +1,16 @@
+# OFFICE server. One look at office, gateway, workshop and disk; alerts to the
+# Discord webhook in backend/.env (SPARROW_ALERT_WEBHOOK). Started each minute
+# by sparrow-watchdog.timer — see backend/src/sparrow/watchdog.py.
+[Unit]
+Description=Sparrow watchdog (one check)
+
+[Service]
+Type=oneshot
+User=sparrow
+Group=sparrow
+WorkingDirectory=/srv/sparrow/backend
+Environment=PYTHONUTF8=1
+ExecStart=/home/sparrow/.local/bin/uv run --frozen python -m sparrow.watchdog
+TimeoutStartSec=60
+NoNewPrivileges=yes
+PrivateTmp=yes

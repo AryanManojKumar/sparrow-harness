@@ -1,0 +1,21 @@
+# OFFICE server. Install: sudo cp deploy/logrotate/sparrow /etc/logrotate.d/sparrow
+#
+# Only the global event log rotates. Two other logs are deliberately absent:
+#   logs/gateway-usage.jsonl and projects/*/logs/run.jsonl are READ BACK to
+#   count the last 24 hours of spend (limits.py). Rotating them would reset
+#   the daily cap to zero every night. They grow with use, not with time;
+#   watch them with the disk check (watchdog.py), and archive with backups.
+#
+# The writer opens, appends and closes on every event (telemetry._append),
+# so a plain rename is safe — no copytruncate, no signal.
+/srv/sparrow/logs/sparrow.jsonl {
+    daily
+    rotate 14
+    maxsize 200M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    dateext
+    create 0640 sparrow sparrow
+}

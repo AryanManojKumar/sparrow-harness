@@ -472,8 +472,25 @@ def _check_money(user: auth.User) -> float | None:
     # gateway's usage log. Both, or the cap misses most of an agent's spend.
     spent = (limits.spent_since(dirs, since)
              + limits.gateway_spent_since(gateway.USAGE_LOG, {d.name for d in dirs}, since))
+    _spend_alert(user, spent, cap)
     limits.check_spend(spent)
     return cap - spent
+
+
+def _spend_alert(user: auth.User, spent: float, cap: float) -> None:
+    """Warn at half and nine-tenths of the cap, once a day per user and step.
+
+    The cap stops spending; this says it is coming, while there is still time
+    to look at what is spending it.
+    """
+    from sparrow import alerts
+
+    for share in (0.9, 0.5):
+        if spent >= share * cap:
+            alerts.notify(f"spend:{user.sub}:{share}:{time.strftime('%Y-%m-%d')}",
+                          f"Spend at {round(share * 100)}% of the daily cap",
+                          f"${spent:.2f} of ${cap:.2f} in the last 24 hours · user {user.sub}")
+            return
 
 
 def _find_run(pid: str, rid: str) -> _Live | None:
@@ -1570,6 +1587,14 @@ class StudioTurn(BaseModel):
     message: str
 
 
+def _studio_failed(pid: str, ev: dict) -> None:
+    """A studio turn that ended in an error the owner did not ask for."""
+    if ev.get("kind") == "error" and not ev.get("stopped"):
+        telemetry.emit(telemetry.Event(time.time(), "error",
+                                       f"studio turn failed: {str(ev.get('text', ''))[:300]}",
+                                       project=pid))
+
+
 def _workshop() -> Workshop:
     try:
         return Workshop()
@@ -1683,11 +1708,30 @@ def studio_turn(pid: str, body: StudioTurn,
         yield f"data: {json.dumps(first)}\n\n"
         try:
             for ev in events:
+                _studio_failed(pid, ev)
                 yield f"data: {json.dumps(ev)}\n\n"
         except (WorkshopError, OSError) as e:
+            _studio_failed(pid, {"kind": "error", "text": str(e)})
             yield f"data: {json.dumps({'kind': 'error', 'text': str(e)})}\n\n"
 
     return StreamingResponse(sse(), media_type="text/event-stream")
+
+
+class ClientError(BaseModel):
+    """A crash in the console, reported by the browser it happened in."""
+
+    message: str = Field(max_length=500)
+    stack: str = Field("", max_length=4000)
+    url: str = Field("", max_length=500)
+
+
+@v1.post("/client-errors", tags=["meta"], status_code=204,
+         summary="Report a crash in the console (browser errors)")
+def report_client_error(body: ClientError, user: auth.User = Depends(_guard)) -> Response:
+    """Logged and alerted like a server error. Signed-in users only, and rate
+    limited like any write, so it cannot be used to flood the log."""
+    telemetry.log_client_error(body.message, stack=body.stack, url=body.url, user=user.sub)
+    return Response(status_code=204)
 
 
 class FollowupAnswer(BaseModel):

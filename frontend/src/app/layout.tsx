@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import { ErrorReporter } from "@/components/error-reporter";
 import "./globals.css";
 
 // Self-hosted at build time and preloaded: no request to Google from the
@@ -21,7 +22,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           stays global. The animated layers do not — see
           components/console-backdrop.tsx, which the home screen mounts and
           the workspace deliberately does not. */}
-      <body className="console-sky min-h-screen antialiased">{children}</body>
+      <body className="console-sky min-h-screen antialiased">
+        {children}
+        <ErrorReporter />
+      </body>
     </html>
   );
 }
