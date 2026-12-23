@@ -584,10 +584,17 @@ def _finish_asset(pid: str, kind: str, prompt: str, shape: str, name: str) -> No
     try:
         data = (eleven.generate(prompt, shape=shape) if kind == "image"
                 else eleven.motion(prompt, shape=shape))
+        note = ""
         if kind == "image":
             data = _as_png(data)
+        else:
+            # As the first build does: raw, a clip is tens of MB with a visible
+            # jump where it repeats.
+            from sparrow.agents.curator import seamless_loop
+            data, note = seamless_loop(data)
         Workshop().put_asset(pid, name, data, replace=True)
-        telemetry.emit(telemetry.Event(time.time(), "image", f"{name} ready ({len(data) // 1024} KB)",
+        telemetry.emit(telemetry.Event(time.time(), "image", f"{name} ready ({len(data) // 1024} KB)"
+                                       + (f" · {note}" if note else ""),
                                        project=pid),
                        console=f"  asset     {pid}/{name} ready, {len(data) // 1024} KB")
     except Exception as e:  # noqa: BLE001 — a background job has no caller to raise to

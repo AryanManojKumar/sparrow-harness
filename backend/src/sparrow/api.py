@@ -287,15 +287,11 @@ class _Live:
     feed as one that started it.
     """
 
-    def __init__(self, pid: str, run: Run, user: str = auth.LOCAL.sub,
-                 budget_left: float | None = None) -> None:
+    def __init__(self, pid: str, run: Run, user: str = auth.LOCAL.sub) -> None:
         self.pid = pid
-        # Who started it, for the parallel-run limit, and how many dollars of
-        # their daily cap were left then. None: no cap.
-        self.user = user
-        self.budget_left = budget_left
-        self.spent_at_start = run.spent
-        self._over_budget_flagged = False
+        self.user = user        # who started it, for the parallel-run limit
+        self.spent_at_start = _real_spend(pid)["total"]
+        self._costly_flagged = False
         # A run is a resource with its own URL. The id is what lets a client
         # start a run and then read ITS events, rather than "whatever is
         # running now" — which, for a leg that reaches its gate in
@@ -363,23 +359,19 @@ class _Live:
             _LIVE.pop(self.pid, None)
             _ADVANCING.discard(self.pid)
 
-    def _check_budget(self, run: Run) -> None:
-        """Stop a run that has spent the rest of its owner's daily cap.
+    def spent(self) -> float:
+        return max(0.0, _real_spend(self.pid)["total"] - self.spent_at_start)
 
-        The cap is checked before a run starts, but one run costs $8–13, so a
-        user at $10 of $15 could start one and end the day at $23. This is the
-        same cooperative stop as DELETE …/runs: it lands at the run's next
-        event, never halfway through a write, and the stage resumes tomorrow.
-        """
-        if self.budget_left is None or self._over_budget_flagged:
+    def _check_cost(self) -> None:
+        """Tell the operator about a build costing far more than one should.
+        It is never stopped for it: they can decide to (DELETE …/runs)."""
+        if self._costly_flagged or self.spent() < limits.COSTLY:
             return
-        if run.spent - self.spent_at_start >= self.budget_left:
-            self._over_budget_flagged = True
-            run.stop_requested = True
-            self._publish({"stage": run.stage.value, "kind": "progress",
-                           "message": "daily spending limit reached — stopping at the "
-                                      "next step; the run can resume when the limit frees up",
-                           "cost": 0, "data": {}, "spent": _real_spend(self.pid)["total"]})
+        self._costly_flagged = True
+        from sparrow import alerts
+        alerts.notify(f"costly:{self.id}", f"One build has passed ${limits.COSTLY:.0f}",
+                      f"{self.pid} has cost ${self.spent():.2f} in this run and is still "
+                      "going. It will not be stopped automatically.")
 
     def _drive(self, run: Run) -> None:
         try:
@@ -387,12 +379,14 @@ class _Live:
                 self._publish({"stage": ev.stage.value, "kind": ev.kind,
                                "message": ev.message, "cost": ev.cost,
                                "data": ev.data, "spent": _real_spend(self.pid)["total"]})
-                self._check_budget(run)
+                self._check_cost()
         except Exception as e:  # advance() catches stage errors; this is the rest
             self._publish({"stage": run.stage.value, "kind": "failed",
                            "message": f"{type(e).__name__}: {e}", "cost": 0,
                            "data": {}, "spent": _real_spend(self.pid)["total"]})
         finally:
+            if _first_version_ready(run):
+                _mark_site(self.pid, "finished_at")
             self._finish()
 
     def _publish(self, payload: dict[str, Any]) -> None:
@@ -470,37 +464,92 @@ def _real_spend(pid: str) -> dict[str, float]:
     return out
 
 
-def _check_money(user: auth.User) -> float | None:
-    """Refuse new paid work past the user's daily cap (429), and return how
-    many dollars are left — or None when there is no cap."""
-    cap = limits.daily_cap()
-    if not cap:
-        return None
-    dirs = _owned_dirs(user)
+# Checking the caps and registering the run they allowed must be one step, or
+# two people starting together both fit under what was left for one.
+_MONEY = threading.Lock()
+
+
+def _check_money(user: auth.User) -> None:
+    """Refuse NEW paid work past the user's daily cap or everyone's (429).
+
+    Only ever called before something starts. Nothing in flight is stopped,
+    and a site already being built is let through to finish — see `_underway`.
+    """
     since = time.time() - limits.DAY
     # Pipeline calls are in the run logs; the studio agent's are only in the
     # gateway's usage log. Both, or the cap misses most of an agent's spend.
-    spent = (limits.spent_since(dirs, since)
-             + limits.gateway_spent_since(gateway.USAGE_LOG, {d.name for d in dirs}, since))
-    _spend_alert(user, spent, cap)
-    limits.check_spend(spent)
-    return cap - spent
+    if limits.daily_cap() and not limits.is_uncapped(user.sub):
+        dirs = _owned_dirs(user)
+        limits.check_spend(
+            limits.spent_since(dirs, since)
+            + limits.gateway_spent_since(gateway.USAGE_LOG, {d.name for d in dirs}, since))
+    cap = limits.total_daily_cap()
+    if cap:
+        spent = (limits.spent_since([f.parent.parent for f in PROJECTS.glob("*/logs/run.jsonl")],
+                                    since)
+                 + limits.gateway_spent_since(gateway.USAGE_LOG, None, since))
+        reserved = sum(max(0.0, limits.RESERVE - live.spent())
+                       for live in list(_LIVE.values()) if not live.done)
+        _spend_alert(spent, reserved, cap)
+        limits.check_total(spent, reserved)
 
 
-def _spend_alert(user: auth.User, spent: float, cap: float) -> None:
-    """Warn at half and nine-tenths of the cap, once a day per user and step.
-
-    The cap stops spending; this says it is coming, while there is still time
-    to look at what is spending it.
-    """
+def _spend_alert(spent: float, reserved: float, cap: float) -> None:
+    """Warn at half and nine-tenths of the total cap, and when it is reached and
+    people are being turned away: once a day each. About the total only — one
+    person using their own allowance is normal, not news."""
     from sparrow import alerts
 
+    today = time.strftime("%Y-%m-%d")
+    detail = (f"${spent:.2f} of ${cap:.2f} in the last 24 hours, everyone together, plus "
+              f"${reserved:.2f} set aside for builds in progress. Images and video not included.")
+    if spent + reserved >= cap:
+        alerts.notify(f"spend:total:full:{today}",
+                      "Daily spending cap reached: new sites and edits are being refused", detail)
+        return
     for share in (0.9, 0.5):
         if spent >= share * cap:
-            alerts.notify(f"spend:{user.sub}:{share}:{time.strftime('%Y-%m-%d')}",
-                          f"Spend at {round(share * 100)}% of the daily cap",
-                          f"${spent:.2f} of ${cap:.2f} in the last 24 hours · user {user.sub}")
+            alerts.notify(f"spend:total:{share}:{today}",
+                          f"Spend at {round(share * 100)}% of the daily cap", detail)
             return
+
+
+# ── a site that has started always finishes ─────────────────────────────────
+# One site is several runs: it can pause at a gate, be stopped, or lose its
+# server, and each time a new POST …/runs carries on. So "started" is a fact
+# about the site, on disk, not about the run.
+
+def _site_marks(pid: str) -> dict[str, float]:
+    try:
+        marks = json.loads((PROJECTS / pid / "first-version.json").read_text(encoding="utf-8"))
+        return marks if isinstance(marks, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _mark_site(pid: str, what: str) -> None:
+    marks = _site_marks(pid)
+    if what in marks:
+        return
+    try:
+        (PROJECTS / pid / "first-version.json").write_text(
+            json.dumps({**marks, what: time.time()}), encoding="utf-8")
+    except OSError:
+        pass    # worst case the caps apply to it again; the run itself is unaffected
+
+
+def _first_version_ready(run: Run) -> bool:
+    # VERIFY raises the preview gate while the pointer still says VERIFY.
+    return (run.stage in (Stage.GATE_PREVIEW, Stage.DONE)
+            or (run.pending is not None and run.pending.gate is Stage.GATE_PREVIEW))
+
+
+def _underway(pid: str) -> bool:
+    """Its first version was let start and is not finished: no cap applies,
+    unless it has already cost far more than a site should (`limits.COSTLY`)."""
+    marks = _site_marks(pid)
+    return ("started_at" in marks and "finished_at" not in marks
+            and _real_spend(pid)["total"] < limits.COSTLY)
 
 
 def _find_run(pid: str, rid: str) -> _Live | None:
@@ -805,7 +854,7 @@ def suggest(body: SuggestRequest) -> dict[str, Any]:
 
 @v1.post("/briefs", tags=["elicitation"],
          summary="Turn one sentence into a draft brief (stores nothing)")
-def interview(body: InterviewRequest) -> dict[str, Any]:
+def interview(body: InterviewRequest, user: auth.User = Depends(_guard)) -> dict[str, Any]:
     """One sentence in, a structured brief out — plus what had to be assumed.
 
     Deliberately does NOT create the project, and stores nothing: the draft is
@@ -813,7 +862,11 @@ def interview(body: InterviewRequest) -> dict[str, Any]:
     brief, corrects the assumptions, and only then commits with POST
     /v1/projects: CLAUDE.md §2, nothing is generated until the brief exists and
     is right.
+
+    The first step of a new site, so the spending caps are checked here too:
+    better refused now than after correcting a brief that cannot be built.
     """
+    _check_money(user)
     from sparrow.agents.interviewer import BriefDraft
 
     brief, constraints, assumed, confidence = BriefDraft().interview(body.prompt)
@@ -1135,14 +1188,17 @@ def start_run(pid: str, response: Response,
         # Attaching costs nothing, so neither limit below applies to it.
         response.status_code = 200
     else:
-        budget_left = _check_money(user)
-        busy = [l for l in _LIVE.values() if not l.done and l.user == user.sub]
-        if len(busy) >= limits.max_parallel_runs():
-            raise limits.too_many(
-                limits.Budget("parallel", limits.max_parallel_runs(), 60), 30,
-                f"one run at a time — {busy[0].pid!r} is still running. Wait for "
-                "its gate, or stop it, before starting another")
-        live = _Live(pid, run, user=user.sub, budget_left=budget_left).start()
+        with _MONEY:
+            if not _underway(pid):
+                _check_money(user)
+            busy = [l for l in _LIVE.values() if not l.done and l.user == user.sub]
+            if len(busy) >= limits.max_parallel_runs():
+                raise limits.too_many(
+                    limits.Budget("parallel", limits.max_parallel_runs(), 60), 30,
+                    f"one run at a time — {busy[0].pid!r} is still running. Wait for "
+                    "its gate, or stop it, before starting another")
+            _mark_site(pid, "started_at")
+            live = _Live(pid, run, user=user.sub).start()
     view = _run_view(live)
     response.headers["Location"] = view["links"]["self"]
     return view
@@ -1697,8 +1753,8 @@ def studio_turn(pid: str, body: StudioTurn,
     (which tool on which file), `tool_error`, and finally `done` (the agent's
     reply, the files changed, the checkpoint) or `error`.
 
-    A turn is paid agent work, so it is refused past the daily cap. Unlike a
-    run it is not stopped part-way: the cap is checked before it starts.
+    A turn is paid agent work, so it is refused past a daily cap — before it
+    starts, never part-way.
     """
     _check_money(user)
     run = _studio_ready(pid)

@@ -10,9 +10,14 @@ layers, cheapest first:
 2. **Per-user request budgets**, by what the request does: reading is cheap,
    writing less so, and a request that calls a model (a run, a studio turn, a
    brief, suggestions) has a budget per hour.
-3. **Per-user money**: at most N runs in flight at once, and a daily spending
-   cap counted from the project logs — so it survives a restart, and a run
-   that crosses it mid-way is stopped at its next event.
+3. **Money**: at most N runs in flight per user, a daily spending cap per user,
+   and one across all users — sign-up is open, so per-user caps alone add up
+   to no cap at all. Counted from the logs, so they survive a restart.
+
+**A site that has started building always finishes.** The caps are checked
+before something new starts and never stop work in progress: half a website is
+worth nothing to its owner and has already been paid for. What a build in
+flight may still cost is set aside instead (`RESERVE`).
 
 Counters live in this process's memory: right for the single-server demo
 (one uvicorn worker), and the first thing that moves to Redis when there is
@@ -142,6 +147,30 @@ def daily_cap() -> float:
         return 15.0
 
 
+def is_uncapped(sub: str) -> bool:
+    """The operator's own accounts: no per-user cap. Everyone's total still
+    applies to them, since that one protects the bill."""
+    names = os.environ.get("SPARROW_UNCAPPED_USERS", "").split(",")
+    return sub in {n.strip() for n in names if n.strip()}
+
+
+def total_daily_cap() -> float:
+    """Dollars for everyone together per rolling 24 hours. 0 turns it off."""
+    try:
+        return max(0.0, float(os.environ.get("SPARROW_TOTAL_DAILY_SPEND_USD") or 50))
+    except ValueError:
+        return 50.0
+
+
+# What one build is assumed to cost until it has: measured $6–10.
+RESERVE = 10.0
+# Three times a normal build. In flight, it only raises an alert — the build
+# goes on. But a site that has cost this much and is STILL unfinished loses its
+# exemption from the caps when it is next started: otherwise stopping and
+# restarting one build in a loop would spend without limit.
+COSTLY = 30.0
+
+
 def max_parallel_runs() -> int:
     try:
         return max(1, int(os.environ.get("SPARROW_MAX_PARALLEL_RUNS", "1")))
@@ -188,8 +217,9 @@ def spent_since(project_dirs: list[Path], since: float) -> float:
     return total
 
 
-def gateway_spent_since(usage_log: Path, pids: set[str], since: float) -> float:
-    """What the studio agent's model calls cost these projects since `since`.
+def gateway_spent_since(usage_log: Path, pids: set[str] | None, since: float) -> float:
+    """What the studio agent's model calls cost these projects since `since`
+    (`pids=None`: every project).
 
     Every agent call goes through the gateway, which records it in its own
     usage log (`gateway.USAGE_LOG`). Run logs see only a summary of the calls
@@ -210,7 +240,7 @@ def gateway_spent_since(usage_log: Path, pids: set[str], since: float) -> float:
         if not isinstance(row, dict):        # a stray scalar line must not stop the count
             continue
         cost = row.get("cost")
-        if (row.get("pid") in pids and isinstance(cost, (int, float)) and cost > 0
+        if ((pids is None or row.get("pid") in pids) and isinstance(cost, (int, float)) and cost > 0
                 and float(row.get("ts", 0)) >= since):
             total += float(cost)
     return total
@@ -219,7 +249,17 @@ def gateway_spent_since(usage_log: Path, pids: set[str], since: float) -> float:
 def check_spend(spent_today: float) -> None:
     cap = daily_cap()
     if cap and spent_today >= cap:
-        raise HTTPException(429, f"daily spending limit reached: ${spent_today:.2f} of "
-                                 f"${cap:.2f} in the last 24 hours. It frees up as "
-                                 "yesterday's runs age out of the window.",
+        raise HTTPException(429, f"You've reached your daily spending limit: ${spent_today:.2f} "
+                                 f"of ${cap:.2f} in the last 24 hours. Your sites are safe, and "
+                                 "you can start new work once earlier work is a day old.",
+                            headers={"Retry-After": "3600"})
+
+
+def check_total(spent_today: float, reserved: float) -> None:
+    """Refuse new work once everyone's spend, plus what the builds in flight
+    may still cost, reaches the cap. The figures are not the caller's business."""
+    cap = total_daily_cap()
+    if cap and spent_today + reserved >= cap:
+        raise HTTPException(429, "Sparrow is at its limit for today, so new sites and edits are "
+                                 "paused. Your work is safe — please try again in a few hours.",
                             headers={"Retry-After": "3600"})

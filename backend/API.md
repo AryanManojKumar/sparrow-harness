@@ -88,11 +88,17 @@ every refusal a `429` with `Retry-After` (and `RateLimit-Limit` / `-Remaining` /
 | autocomplete suggestions | signed-in user | 240 / hour |
 | **runs in flight** | signed-in user | `SPARROW_MAX_PARALLEL_RUNS` (default 1). Attaching to your own run is free |
 | **LLM spend** | signed-in user | `SPARROW_DAILY_SPEND_USD` per rolling 24 h (default $15, `0` = off) |
+| **LLM spend** | everyone together | `SPARROW_TOTAL_DAILY_SPEND_USD` per rolling 24 h (default $50, `0` = off) |
 
-The spending cap is summed from the logs of every project the user owns, so it survives a
-restart. It refuses a new run, studio turn or follow-up once reached, and **a run that
-crosses it part-way is stopped at its next event** (`kind: "stopped"`, resumable). Image
-and video generation are not metered in dollars and do not count toward it.
+Accounts listed in `SPARROW_UNCAPPED_USERS` skip the per-user cap, never the total.
+
+The spending caps are summed from the logs, so they survive a restart. Once one is reached,
+a new brief, run, studio turn or follow-up is refused. **Work already started is never
+stopped, and a site whose first version is not finished may always continue** — unless that
+site has itself cost over $30, which closes the loophole of restarting one build forever. The
+total also sets aside $10 for each run in flight. The operator is alerted at 50%, 90% and
+100% of the total, and when one run passes $30. Image and video generation are not metered
+in dollars and do not count.
 
 The client IP comes from the console, which forwards it as `X-Sparrow-Client-IP` (from
 Cloudflare's `CF-Connecting-IP`, or the first `X-Forwarded-For` hop). The office believes

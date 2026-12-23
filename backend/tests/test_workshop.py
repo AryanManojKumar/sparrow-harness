@@ -437,6 +437,20 @@ def test_generate_asset_reserves_a_placeholder_then_replaces_it(monkeypatch):
     assert "Do not wait" in text
 
 
+def test_a_studio_video_is_compressed_and_looped_like_the_first_builds(monkeypatch):
+    from sparrow import eleven
+    from sparrow.agents import curator
+    from sparrow.workshop import client as wclient
+    monkeypatch.setattr(eleven, "motion", lambda prompt, shape: b"raw clip")
+    monkeypatch.setattr(curator, "seamless_loop", lambda mp4: (b"small " + mp4, "looped"))
+    monkeypatch.setattr(wclient, "Workshop", _FakeWorkshop)
+    _FakeWorkshop.puts = []
+    gateway.generate_asset("site-1", "iv", {
+        "kind": "video", "prompt": "mist moving over the coffee hills", "shape": "wide",
+        "filename": "hero-motion"}, wait=True)
+    assert _FakeWorkshop.puts[-1] == ("site-1", "hero-motion.mp4", b"small raw clip", True)
+
+
 def test_generate_asset_answers_before_the_provider_finishes(monkeypatch):
     import threading
 
@@ -454,6 +468,11 @@ def test_generate_asset_answers_before_the_provider_finishes(monkeypatch):
     assert [p[1] for p in _FakeWorkshop.puts] == ["hero-motion.mp4"], \
         "reserved before the video exists — the agent is not kept waiting"
     release.set()
+    # Its own late video must land here, not in the next test's list.
+    deadline = time.monotonic() + 10
+    while len(_FakeWorkshop.puts) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(_FakeWorkshop.puts) == 2
 
 
 def test_a_failed_generation_leaves_the_placeholder(monkeypatch):

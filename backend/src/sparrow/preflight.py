@@ -143,12 +143,14 @@ def office(env: Mapping[str, str | None], console: Mapping[str, str | None]) -> 
     if not setting(env, "SPARROW_ALERT_WEBHOOK"):
         out.append(Missing("SPARROW_ALERT_WEBHOOK", "nobody is told when something breaks",
                            required=False))
-    try:
-        capped = float(setting(env, "SPARROW_DAILY_SPEND_USD") or 15) > 0
-    except ValueError:
-        capped = True       # limits.daily_cap falls back to its default
-    if not capped:
-        out.append(Missing("SPARROW_DAILY_SPEND_USD", "0 means no spending cap", required=False))
+    for name, who in (("SPARROW_DAILY_SPEND_USD", "per user"),
+                      ("SPARROW_TOTAL_DAILY_SPEND_USD", "across all users")):
+        try:
+            off = bool(setting(env, name)) and float(setting(env, name)) <= 0
+        except ValueError:
+            off = False         # limits.py falls back to its default
+        if off:
+            out.append(Missing(name, f"0 means no spending cap {who}", required=False))
     return out
 
 

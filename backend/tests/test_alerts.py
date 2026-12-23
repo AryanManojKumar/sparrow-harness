@@ -163,16 +163,36 @@ def test_an_oversized_browser_report_is_refused(client, sent):
     assert not any("Browser error" in m for m in sent)
 
 
-def test_spend_warns_at_half_and_nine_tenths_once_a_day(sent):
+def test_total_spend_warns_at_half_nine_tenths_and_full_once_a_day(sent):
     import sparrow.api as api
-    user = auth.User("google|1", frozenset())
-    api._spend_alert(user, 4.0, 10.0)
-    assert sent == []
-    api._spend_alert(user, 6.0, 10.0)
-    api._spend_alert(user, 7.0, 10.0)
+    api._spend_alert(20.0, 10.0, 50.0)
+    assert sent == [], "money set aside is not money spent"
+    api._spend_alert(26.0, 0.0, 50.0)
+    api._spend_alert(30.0, 0.0, 50.0)
     assert len(sent) == 1 and "50%" in sent[0]
-    api._spend_alert(user, 9.5, 10.0)
+    api._spend_alert(46.0, 0.0, 50.0)
     assert len(sent) == 2 and "90%" in sent[1]
+    api._spend_alert(46.0, 10.0, 50.0)
+    api._spend_alert(52.0, 0.0, 50.0)
+    assert len(sent) == 3 and "being refused" in sent[2]
+
+
+def test_a_build_costing_far_too_much_alerts_once_and_goes_on(sent, monkeypatch):
+    from types import SimpleNamespace
+
+    import sparrow.api as api
+    from sparrow.orchestrator import Stage
+    cost = {"total": 5.0}
+    monkeypatch.setattr(api, "_real_spend", lambda pid: cost)
+    run = SimpleNamespace(stage=Stage.BUILD, stop_requested=False)
+    live = api._Live("p1", run)
+    cost["total"] = 34.0                    # 29 in this run
+    live._check_cost()
+    assert sent == []
+    cost["total"] = 36.0
+    live._check_cost()
+    live._check_cost()
+    assert len(sent) == 1 and "passed $30" in sent[0] and not run.stop_requested
 
 
 def test_a_studio_error_alerts_and_a_stop_does_not(sent):

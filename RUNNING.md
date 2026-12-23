@@ -74,7 +74,9 @@ Copy `backend/.env.example` to `backend/.env`. Never commit it (it is gitignored
 | `WORKSHOP_TOKEN` | **yes** | 24+ random chars. Office sends it on every call to the workshop. Generate: `openssl rand -base64 32` |
 | `WORKSHOP_URL` | no | default `http://127.0.0.1:8100` |
 | `SPARROW_BUILDER` | no | `agent` (default) or `sections` |
-| `SPARROW_DAILY_SPEND_USD` | no | LLM dollars per user per rolling 24 h, default 15, `0` = off |
+| `SPARROW_DAILY_SPEND_USD` | no | LLM dollars per user per rolling 24 h, default 15, `0` = off. Checked before work starts, never during |
+| `SPARROW_TOTAL_DAILY_SPEND_USD` | no | the same for all users together, default 50 |
+| `SPARROW_UNCAPPED_USERS` | no | Auth0 user ids (comma-separated) without the per-user cap; the total still applies |
 | `SPARROW_MAX_PARALLEL_RUNS` | no | runs one user may have in flight, default 1 |
 
 The office reads `.env` **once at start**. `--reload` watches code, not `.env` — restart
@@ -462,10 +464,11 @@ sudo ufw allow 22 && sudo ufw allow 80 && sudo ufw allow 443 && sudo ufw enable
 - Leave `SPARROW_LOG_PROMPTS` empty, so prompts are not written to logs the API serves.
 
 Limits in the code (`backend/API.md` → *Limits*): per-IP and per-user request budgets, one
-run in flight per user, and a daily LLM spending cap per user — `SPARROW_DAILY_SPEND_USD`
-(default $15) and `SPARROW_MAX_PARALLEL_RUNS` (default 1) in `backend/.env`. The provider
+run in flight per user (`SPARROW_MAX_PARALLEL_RUNS`), and daily LLM spending caps per user
+(`SPARROW_DAILY_SPEND_USD`, $15) and for everyone together (`SPARROW_TOTAL_DAILY_SPEND_USD`,
+$50), in `backend/.env`. They refuse new work and never stop a site being built. The provider
 caps above still matter: image and video generation are not metered in dollars, so the
-daily cap does not count them. Grant `build:sites` only to people you trust with that.
+daily caps do not count them. Grant `build:sites` only to people you trust with that.
 
 ### 6.4 Before shipping a frontend change
 

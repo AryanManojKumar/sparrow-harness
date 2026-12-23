@@ -6,8 +6,8 @@ a loop. What they hold:
 - a budget is a sliding window, refused with 429 + Retry-After when spent
 - what a request costs depends on what it does (a run is not a GET)
 - one run at a time per user, and attaching to your own run is free
-- the daily cap is read from the project logs (so it survives a restart),
-  refuses new paid work past it, and stops a run that crosses it mid-way
+- the daily caps, per user and for everyone, are read from the logs (so they
+  survive a restart) and refuse NEW paid work; a site being built always finishes
 - the per-IP limit runs before the token is checked, and the forwarded client
   address is believed only from the console on the same machine
 """
@@ -37,6 +37,10 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "PROJECTS", tmp_path / "projects")
     monkeypatch.setattr(api, "ROOT", tmp_path)
     monkeypatch.delenv("SPARROW_DAILY_SPEND_USD", raising=False)
+    monkeypatch.delenv("SPARROW_TOTAL_DAILY_SPEND_USD", raising=False)
+    monkeypatch.delenv("SPARROW_UNCAPPED_USERS", raising=False)
+    from sparrow import gateway          # never this machine's real usage log
+    monkeypatch.setattr(gateway, "USAGE_LOG", tmp_path / "no-usage-yet.jsonl")
     yield api
     for live in list(api._LIVE.values()):
         live.run.stop_requested = True
@@ -81,6 +85,20 @@ def _log_cost(tmp_path, pid, cost, age_seconds=0.0):
     with log.open("a", encoding="utf-8") as f:
         f.write(json.dumps({"ts": time.time() - age_seconds, "kind": "llm",
                             "message": "builder", "cost": cost}) + "\n")
+
+
+def _stopped_build(client, api, tmp_path, pid):
+    """A site let start, whose build stopped before its first version."""
+    def build(run):
+        run.stop_requested = True
+        yield Event(Stage.BUILD, "progress", "section 1")
+        yield Event(Stage.BUILD, "progress", "section 2")
+    run = Run(pid, tmp_path, {Stage.BUILD: build})
+    run.stage = Stage.BUILD
+    api._RUNS[pid] = run
+    assert client.post(f"/v1/projects/{pid}/runs").status_code == 202
+    _wait_done(api, pid)
+    assert "finished_at" not in api._site_marks(pid)
 
 
 # ── the window ────────────────────────────────────────────────────────────
@@ -175,6 +193,7 @@ def test_spend_older_than_a_day_does_not_count(client, api, tmp_path, monkeypatc
 
 def test_a_cap_of_zero_turns_it_off(client, api, tmp_path, monkeypatch):
     monkeypatch.setenv("SPARROW_DAILY_SPEND_USD", "0")
+    monkeypatch.setenv("SPARROW_TOTAL_DAILY_SPEND_USD", "0")
     _log_cost(tmp_path, "p1", 500.0)
     release = _held(api, tmp_path, "p1")
     assert client.post("/v1/projects/p1/runs").status_code == 202
@@ -182,24 +201,107 @@ def test_a_cap_of_zero_turns_it_off(client, api, tmp_path, monkeypatch):
     _wait_done(api, "p1")
 
 
-def test_a_run_that_crosses_the_cap_is_stopped_at_its_next_event(client, api, tmp_path,
-                                                                 monkeypatch):
-    """Checked only at the start, a user at $10 of $15 could start a $13 run."""
+def test_a_build_that_crosses_every_cap_still_finishes(client, api, tmp_path, monkeypatch):
+    """The owner's rule: a website being built never stops because of our cap."""
     monkeypatch.setenv("SPARROW_DAILY_SPEND_USD", "15")
-    _log_cost(tmp_path, "p1", 10.0)
-    release = _held(api, tmp_path, "p1", steps=[
-        Event(Stage.BUILD, "progress", "section 1", cost=6.0),      # $16 — over
-        Event(Stage.BUILD, "progress", "section 2", cost=6.0),      # must not happen
-        Event(Stage.BUILD, "progress", "section 3", cost=6.0),
-    ])
+    monkeypatch.setenv("SPARROW_TOTAL_DAILY_SPEND_USD", "15")
+    _log_cost(tmp_path, "p1", 1.0)
+
+    def build(run):
+        for n in (1, 2, 3):
+            _log_cost(tmp_path, "p1", 9.0)          # $28 by the end
+            yield Event(Stage.BUILD, "progress", f"section {n}", cost=9.0)
+    run = Run("p1", tmp_path, {Stage.BUILD: build})
+    run.stage = Stage.BUILD
+    api._RUNS["p1"] = run
     assert client.post("/v1/projects/p1/runs").status_code == 202
-    release.set()
     live = _wait_done(api, "p1")
     messages = [e["message"] for e in live.history]
-    kinds = [e["kind"] for e in live.history]
-    assert any("daily spending limit" in m for m in messages)
-    assert kinds[-1] == "stopped"
-    assert "section 3" not in messages
+    assert "section 3" in messages
+    assert not any(e["kind"] == "stopped" for e in live.history)
+
+
+def test_a_half_built_site_may_continue_past_the_caps(client, api, tmp_path, monkeypatch):
+    """One site is several runs — a pause, a stop, a restarted server."""
+    monkeypatch.setenv("SPARROW_DAILY_SPEND_USD", "15")
+    _stopped_build(client, api, tmp_path, "p1")
+    _log_cost(tmp_path, "p1", 18.0)
+    release = _held(api, tmp_path, "p1")
+    assert client.post("/v1/projects/p1/runs").status_code == 202
+    release.set()
+    _wait_done(api, "p1")
+    _held(api, tmp_path, "p2")
+    assert client.post("/v1/projects/p2/runs").status_code == 429, "but not a second site"
+
+
+def test_a_finished_first_version_is_new_work_again(client, api, tmp_path, monkeypatch):
+    monkeypatch.setenv("SPARROW_DAILY_SPEND_USD", "15")
+    release = _held(api, tmp_path, "p1")                 # BUILD, then on to DONE
+    release.set()
+    assert client.post("/v1/projects/p1/runs").status_code == 202
+    _wait_done(api, "p1")
+    assert "finished_at" in api._site_marks("p1")
+    _log_cost(tmp_path, "p1", 18.0)
+    _held(api, tmp_path, "p1")                           # sent back with a note
+    assert client.post("/v1/projects/p1/runs").status_code == 429
+
+
+def test_restarting_one_unfinished_build_forever_is_not_a_way_round(client, api, tmp_path,
+                                                                    monkeypatch):
+    monkeypatch.setenv("SPARROW_DAILY_SPEND_USD", "15")
+    _stopped_build(client, api, tmp_path, "p1")
+    _log_cost(tmp_path, "p1", limits.COSTLY + 1)
+    _held(api, tmp_path, "p1")
+    assert client.post("/v1/projects/p1/runs").status_code == 429
+
+
+def test_everyones_spend_together_is_capped(client, api, tmp_path, monkeypatch):
+    from sparrow import gateway
+    monkeypatch.setenv("SPARROW_DAILY_SPEND_USD", "15")
+    monkeypatch.setenv("SPARROW_TOTAL_DAILY_SPEND_USD", "50")
+    usage = tmp_path / "gateway-usage.jsonl"
+    usage.write_text(json.dumps({"ts": time.time(), "pid": "strangers", "cost": 51.0}) + "\n",
+                     encoding="utf-8")
+    monkeypatch.setattr(gateway, "USAGE_LOG", usage)
+    _held(api, tmp_path, "p1")
+    for r in (client.post("/v1/projects/p1/runs"),
+              client.post("/v1/briefs", json={"prompt": "a bakery"})):
+        assert r.status_code == 429 and "at its limit for today" in r.json()["detail"]
+        assert "$" not in r.json()["detail"], "the total is the operator's business"
+
+
+def test_an_uncapped_account_skips_its_own_cap_but_not_the_total(client, api, tmp_path,
+                                                                monkeypatch):
+    monkeypatch.setenv("SPARROW_DAILY_SPEND_USD", "15")
+    monkeypatch.setenv("SPARROW_TOTAL_DAILY_SPEND_USD", "50")
+    _log_cost(tmp_path, "p1", 20.0)
+    _held(api, tmp_path, "p1").set()
+    monkeypatch.setenv("SPARROW_UNCAPPED_USERS", "google-oauth2|someone-else")
+    assert client.post("/v1/projects/p1/runs").status_code == 429
+    monkeypatch.setenv("SPARROW_UNCAPPED_USERS", "google-oauth2|someone-else, local|dev")
+    assert client.post("/v1/projects/p1/runs").status_code == 202
+    _wait_done(api, "p1")
+    _log_cost(tmp_path, "p1", 31.0)
+    _held(api, tmp_path, "p2").set()
+    assert client.post("/v1/projects/p2/runs").status_code == 429
+
+
+def test_builds_in_progress_are_set_aside_from_the_total(client, api, tmp_path, monkeypatch):
+    """$45 spent and one build running: $5 is not free, that build needs it."""
+    monkeypatch.setenv("SPARROW_DAILY_SPEND_USD", "0")
+    monkeypatch.setenv("SPARROW_MAX_PARALLEL_RUNS", "5")
+    monkeypatch.setenv("SPARROW_TOTAL_DAILY_SPEND_USD", "50")
+    _log_cost(tmp_path, "p1", 39.0)
+    release = _held(api, tmp_path, "p1")
+    assert client.post("/v1/projects/p1/runs").status_code == 202
+    _log_cost(tmp_path, "p2", 2.0)                       # 41 spent + 10 set aside
+    other = _held(api, tmp_path, "p2")
+    assert client.post("/v1/projects/p2/runs").status_code == 429
+    release.set()
+    _wait_done(api, "p1")
+    assert client.post("/v1/projects/p2/runs").status_code == 202, "p1 needed none of it"
+    other.set()
+    _wait_done(api, "p2")
 
 
 def test_the_agents_spend_through_the_gateway_counts_too(client, api, tmp_path, monkeypatch):
