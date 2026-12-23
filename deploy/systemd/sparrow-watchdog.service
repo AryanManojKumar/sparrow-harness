@@ -10,6 +10,8 @@ User=sparrow
 Group=sparrow
 WorkingDirectory=/srv/sparrow/backend
 Environment=PYTHONUTF8=1
+# SPARROW_GATEWAY_URL: the gateway listens on the private address, not loopback.
+EnvironmentFile=/etc/sparrow/office.env
 ExecStart=/home/sparrow/.local/bin/uv run --frozen python -m sparrow.watchdog
 TimeoutStartSec=60
 NoNewPrivileges=yes

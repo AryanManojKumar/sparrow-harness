@@ -1,0 +1,4 @@
+# These run or are read on Linux servers: a CRLF line ending breaks a shell
+# script ("bad interpreter") and a systemd unit, even when edited on Windows.
+*.sh text eol=lf
+deploy/** text eol=lf

@@ -9,6 +9,8 @@
 # The writer opens, appends and closes on every event (telemetry._append),
 # so a plain rename is safe — no copytruncate, no signal.
 /srv/sparrow/logs/sparrow.jsonl {
+    # Without this logrotate refuses: the folder is writable by the sparrow group.
+    su sparrow sparrow
     daily
     rotate 14
     maxsize 200M

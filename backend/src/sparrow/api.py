@@ -58,6 +58,7 @@ import threading
 import time
 import uuid
 from http import HTTPStatus
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -105,7 +106,16 @@ STATIC = Path(__file__).parent / "static"
 DOCS = (os.environ.get("SPARROW_DOCS", "").strip().lower() in {"1", "true", "on"}
         or auth.auth_disabled())
 
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    from sparrow import preflight
+    preflight.report_at_startup()
+    yield
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     docs_url=None,
     redoc_url=None,
     openapi_url="/openapi.json" if DOCS else None,

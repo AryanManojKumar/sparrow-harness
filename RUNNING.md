@@ -158,6 +158,7 @@ Tested on Ubuntu (arm64). x86_64 is the same — DeepSeek Harness ships wheels f
 ```bash
 sudo apt update
 sudo apt install -y bubblewrap ffmpeg curl git ca-certificates
+# on Windows, for the office: winget install Gyan.FFmpeg   (then reopen the terminal)
 
 # Node 22 — Ubuntu's own nodejs is too old for Next 16
 curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
@@ -506,27 +507,39 @@ workshop (2 OCPU / 12 GB): workshop :8100, bwrap jails, workshop-data/, ONE shar
 | Workshop instance | **No public IP**; launch with no secrets in `user_data` (cloud-init) | Anyone who reaches the metadata service can read `user_data` |
 | VCN network security groups | office → workshop **tcp 8100**; workshop → office **tcp 8001**; nothing else between them | The office reaches the workshop API; the workshop reaches only the gateway |
 
-**Workshop server** (Ubuntu, as root once):
+**Install.** One script per server does everything: system programs (`ffmpeg`, Node 22,
+Chromium, `bwrap`), the locked libraries, the `sparrow` user, both firewalls, the services,
+the watchdog and log rotation. On each fresh Ubuntu 24.04 machine:
 
 ```bash
-apt install -y bubblewrap iptables-persistent git curl
-curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt install -y nodejs
-useradd -m -s /bin/bash sparrow
-git clone <repo> /srv/sparrow && chown -R sparrow: /srv/sparrow
-sudo -u sparrow -i bash -c 'curl -LsSf https://astral.sh/uv/install.sh | sh'
-sudo -u sparrow -i bash -c 'cd /srv/sparrow/backend && ~/.local/bin/uv sync --frozen --extra workshop \
-  && ~/.local/bin/uv run playwright install chromium'
-/srv/sparrow/backend/.venv/bin/playwright install-deps chromium
-sudo -u sparrow -i bash -c 'cd /srv/sparrow/scaffold && npx -y pnpm@11.22.0 install --frozen-lockfile'
-
-mkdir -p /etc/sparrow && echo "GATEWAY_IP=<office private IP>" > /etc/sparrow/firewall.env
-# backend/workshop.env (owner sparrow, mode 600): WORKSHOP_TOKEN (same as the office's),
-# WORKSHOP_ROOT=/srv/sparrow/workshop-data, WORKSHOP_LLM_URL=http://<office private IP>:8001/llm/v1
-# optional: WORKSHOP_FORBIDDEN=<office private IP>:22,<office private IP>:8000
-cp /srv/sparrow/deploy/systemd/sparrow-workshop.service /etc/systemd/system/
-systemctl daemon-reload && systemctl enable --now sparrow-workshop
-journalctl -u sparrow-workshop -n 20     # must show:  workshop isolation: 169.254.169.254:80 blocked
+sudo git clone <repo> /srv/sparrow
+# on the office server
+sudo OFFICE_PRIVATE_IP=10.0.0.2 WORKSHOP_PRIVATE_IP=10.0.0.3 /srv/sparrow/deploy/setup-office.sh
+# on the workshop server
+sudo OFFICE_PRIVATE_IP=10.0.0.2 WORKSHOP_PRIVATE_IP=10.0.0.3 /srv/sparrow/deploy/setup-workshop.sh
 ```
+
+The first run installs, creates the settings files (mode 600) and stops with a list of what
+is missing. Fill those in, then run the same script again; it starts the services only once
+nothing required is missing:
+
+| Server | File | You fill in |
+|---|---|---|
+| office | `backend/.env` | provider keys, `AUTH0_*`, `SPARROW_ALERT_WEBHOOK`. `GATEWAY_SECRET`, `WORKSHOP_TOKEN` and `WORKSHOP_URL` are already set |
+| office | `frontend/.env.local` | `AUTH0_*`, `APP_BASE_URL=https://<your domain>`. `AUTH0_SECRET` is already set |
+| workshop | `backend/workshop.env` | `WORKSHOP_TOKEN`, copied from the office's `backend/.env`. **Never copy any other line of it here** |
+
+**Update** a server: `sudo -u sparrow git -C /srv/sparrow pull`, then run its script again
+(the addresses are remembered). This restarts the services, so not while a site is building.
+
+**Check** a server at any time, e.g. when something seems off:
+
+```bash
+sudo -u sparrow -i bash -c 'cd /srv/sparrow/backend && ~/.local/bin/uv run --frozen python -m sparrow.preflight office'
+# on the workshop: uv run --frozen --extra workshop python -m sparrow.preflight workshop
+```
+
+The office runs the same check when it starts and sends anything missing to the alert channel.
 
 `deploy/workshop-firewall.sh` applies to the `sparrow` user only: the internet stays open
 (the agent browses and its plugins call out), while the metadata service and the private
@@ -536,11 +549,10 @@ so port 53 there stays allowed. The unit runs the script as root on every start,
 address is unreachable from inside a jail (`backend/src/sparrow/workshop/isolation.py`), so a
 firewall that was lost or never applied fails loudly instead of silently.
 
-**Office server**: §6.2 for the office and console (`deploy/systemd/sparrow-office.service`,
-`sparrow-console.service`), plus the gateway on the private address
-(`deploy/systemd/sparrow-gateway.service`, with `OFFICE_PRIVATE_IP=` in
-`/etc/sparrow/office.env`). In `backend/.env`: `WORKSHOP_URL=http://<workshop private IP>:8100`.
-No Node or `node_modules` on this machine: under the agent builder the office never builds.
+**Ports.** The gateway listens on the office's private address and accepts only the workshop;
+the workshop's port accepts only the office. The scripts set this on the machines, because
+Oracle's Ubuntu images refuse incoming ports themselves, whatever the network security groups
+say. The website listens on `127.0.0.1:3000` only: point the Cloudflare Tunnel there.
 
 **Prove it** after the first start, from inside a jail on the workshop server:
 

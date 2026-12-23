@@ -142,7 +142,9 @@ if not _console.handlers:
     h = logging.StreamHandler(sys.stderr)
     h.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S"))
     _console.addHandler(h)
-    _console.setLevel(os.environ.get("SPARROW_LOG_LEVEL", "INFO"))
+    # `or`, not a default: .env.example ships the line blank, and a blank level
+    # raised at import, so the office never started from an untouched template.
+    _console.setLevel(os.environ.get("SPARROW_LOG_LEVEL") or "INFO")
 
 
 def _append(path: Path, line: str) -> None:
