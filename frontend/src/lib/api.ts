@@ -366,8 +366,8 @@ export function uploadAsset(
  * poster. Cheap and cached server-side — unlike the preview, which is a
  * whole live site and costs a page load every time it is mounted.
  */
-export function thumbUrl(projectId: string): string {
-  return `${V1}/projects/${projectId}/thumb`;
+export function thumbUrl(projectId: string, version = 0): string {
+  return `${V1}/projects/${projectId}/thumb?v=${version}`;
 }
 
 /** One section's capture from the last verify pass. */
@@ -419,6 +419,11 @@ export type ProjectSummary = {
   /** The built site, on an address of its own. Good for a day or two: read
    *  it afresh, never store it. */
   preview_url?: string | null;
+  /** Its first version is finished and it is edited in the studio now. `stage`
+   *  stays wherever the pipeline left it. */
+  in_studio?: boolean;
+  /** Changes when the site does; goes into `thumbUrl`. */
+  thumb_version?: number;
   /** Whether `thumbUrl` can answer without launching a browser first. */
   thumb_ready?: boolean;
   /** A run is executing on the server right now — follow it, don't offer Resume. */
@@ -517,6 +522,19 @@ export function getProject(projectId: string): Promise<ProjectDetail> {
 /** A stage id like "gate:design" means a human is blocking the run. */
 export function isWaitingOnHuman(stage?: string): boolean {
   return Boolean(stage?.startsWith("gate:"));
+}
+
+export type ProjectStatus = "running" | "done" | "waiting" | "stopped";
+
+/** What a project's card says about it. The stage alone cannot: a site in the
+ *  studio is finished whatever stage the pipeline stopped recording at, and
+ *  every one of them was shown as "Stopped at verify". */
+export function projectStatus(
+  p: Pick<ProjectSummary, "running" | "in_studio" | "stage">
+): ProjectStatus {
+  if (p.running) return "running";
+  if (p.in_studio || p.stage === "done") return "done";
+  return isWaitingOnHuman(p.stage) ? "waiting" : "stopped";
 }
 
 // ── studio ────────────────────────────────────────────────────────────────

@@ -4,7 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { AlertTriangle, ArrowUpRight, Check, CircleDashed, Hourglass, Loader2 } from "lucide-react";
 
-import { isWaitingOnHuman, thumbUrl, type ProjectSummary } from "@/lib/api";
+import { projectStatus, thumbUrl, type ProjectSummary } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 // The thumbnail is a still, served by GET /projects/{id}/thumb.
@@ -52,7 +52,8 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
     built = 0,
     has_preview,
     preview_url,
-    running,
+    in_studio,
+    thumb_version,
     updated_at,
   } = project;
 
@@ -63,9 +64,10 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
   // the stage field alone cannot tell a run in progress from one that died
   // at the same stage, and reading it as the latter is what showed
   // "Stopped at sources" over a run that was extracting sources.
-  const isRunning = Boolean(running);
-  const needsYou = !isRunning && isWaitingOnHuman(stage);
-  const isDone = stage === "done";
+  const status = projectStatus(project);
+  const isRunning = status === "running";
+  const needsYou = status === "waiting";
+  const isDone = status === "done";
   // An export on disk is the whole condition. It used to also require
   // `built > 0`, on the theory that an export with no built sections is the
   // bare scaffold and would thumbnail as an empty dark rectangle.
@@ -86,9 +88,11 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
   // trigger /advance — that is billable, and a side-effect spend on a click
   // is exactly what this routing exists to prevent.
   //   done | gate:preview  -> the built site, no API call at all
+  //   in the studio        -> the workspace, where it is edited
   //   gate:*               -> the workspace, which reads the open question
   //   anything else        -> the workspace, which offers Resume and waits
-  const goesToPreview = (isDone || stage === "gate:preview") && has_preview && preview_url;
+  const goesToPreview =
+    !in_studio && (isDone || stage === "gate:preview") && has_preview && preview_url;
   const workspaceHref =
     `/build?id=${encodeURIComponent(project_id)}&resume=1` +
     // Saves the workspace guessing whether an export exists; without it a
@@ -133,7 +137,7 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
               {/* eslint-disable-next-line @next/next/no-img-element -- served
                   by the sparrow API, not a Next-optimisable route */}
               <img
-                src={thumbUrl(project_id)}
+                src={thumbUrl(project_id, thumb_version)}
                 alt=""
                 aria-hidden="true"
                 loading="lazy"
@@ -155,6 +159,8 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
                 <Loader2 className="size-5 animate-spin text-indigo-300/80" />
               ) : needsYou ? (
                 <Hourglass className="size-5 text-amber-300/80" />
+              ) : isDone ? (
+                <Check className="size-5" />
               ) : (
                 <CircleDashed className="size-5" />
               )}
@@ -169,9 +175,11 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
                   ? `Running · ${stageLabel(stage).toLowerCase()}`
                   : needsYou
                     ? "Waiting for you"
-                    : `Stopped at ${stageLabel(stage).toLowerCase()}`}
+                    : isDone
+                      ? "Finished"
+                      : `Stopped at ${stageLabel(stage).toLowerCase()}`}
               </p>
-              {sections > 0 && (
+              {sections > 0 && !isDone && (
                 <div className="mt-1 flex w-24 gap-0.5">
                   {Array.from({ length: Math.min(sections, 12) }).map((_, i) => (
                     <span
@@ -226,7 +234,7 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
                 stageLabel(stage)
               )}
             </span>
-            {sections > 0 && (
+            {sections > 0 && !isDone && (
               <span className="text-muted-foreground">
                 {built}/{sections} built
               </span>

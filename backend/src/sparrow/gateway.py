@@ -576,6 +576,16 @@ def _as_png(data: bytes) -> bytes:
         return buf.getvalue()
 
 
+def site_changed(pid: str) -> None:
+    """Note that a site in the workshop now looks different. `studio.json` is
+    the record of the handover; its date is when the site last changed, which
+    is how the card's picture knows it is out of date (`api.thumb`)."""
+    try:
+        os.utime(PROJECTS / pid / "studio.json")
+    except OSError:
+        pass        # not handed over yet: the first version's picture comes later
+
+
 def _finish_asset(pid: str, kind: str, prompt: str, shape: str, name: str,
                   claim: dict | None = None) -> None:
     """Make the real asset and put it where the placeholder is. A failure leaves
@@ -596,6 +606,7 @@ def _finish_asset(pid: str, kind: str, prompt: str, shape: str, name: str,
             from sparrow.agents.curator import seamless_loop
             data, note = seamless_loop(data)
         Workshop().put_asset(pid, name, data, replace=True)
+        site_changed(pid)
         telemetry.emit(telemetry.Event(time.time(), "image", f"{name} ready ({len(data) // 1024} KB)"
                                        + (f" · {note}" if note else ""),
                                        project=pid),

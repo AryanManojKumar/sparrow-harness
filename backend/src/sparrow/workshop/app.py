@@ -11,6 +11,7 @@
     GET    /projects/{pid}/pages                the built site's pages
     GET    /projects/{pid}/links                links on the built site that go nowhere
     GET    /projects/{pid}/shots?route=/        screenshots of a built page (base64 JPEG tiles)
+    GET    /projects/{pid}/still                the home page's first screen, one small JPEG
     GET    /projects/{pid}/checkpoints          history, newest first
     POST   /projects/{pid}/undo                 restore the previous checkpoint
     POST   /projects/{pid}/restore/{cid}        restore a named checkpoint
@@ -174,6 +175,15 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
         if route not in store.routes(p.export):
             raise HTTPException(404, f"no built page {route!r}")
         return look.shoot(p.export, look.base_path(p.workspace), [route])
+
+    @app.get("/projects/{pid}/still", dependencies=guarded)
+    def still(pid: str) -> Response:
+        from sparrow.workshop import look
+        p = held(pid)
+        if not (p.export / "index.html").is_file():
+            raise HTTPException(404, "nothing is built yet")
+        return Response(look.still(p.export, look.base_path(p.workspace)),
+                        media_type="image/jpeg")
 
     @app.get("/projects/{pid}/measure", dependencies=guarded)
     def measure(pid: str, route: str = "/") -> dict:

@@ -112,6 +112,10 @@ class Workshop:
         with self._client(120) as c:
             return self._check(c.get(f"/projects/{pid}/shots", params={"route": route})).json()
 
+    def still(self, pid: str) -> bytes:
+        with self._client(120) as c:
+            return self._check(c.get(f"/projects/{pid}/still")).content
+
     def measure(self, pid: str, route: str = "/") -> dict:
         with self._client(180) as c:
             return self._check(c.get(f"/projects/{pid}/measure",

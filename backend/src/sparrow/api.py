@@ -1043,11 +1043,22 @@ def _project_rows(user: auth.User) -> list[dict[str, Any]]:
         # original's id inside its blackboard — `_assetgate-live` says
         # "crossborder-e2e" and the listing showed two rows with one id, either
         # of which navigated to the wrong project.
+        changed = _site_changed_at(d.name)
         row: dict[str, Any] = {
             "project_id": d.name,
-            "updated_at": f.stat().st_mtime,
+            # An edit in the studio changes the site, not the blackboard.
+            "updated_at": max(f.stat().st_mtime, changed or 0),
             # What the UI needs to decide whether a card is clickable at all.
-            "has_preview": (d / "workspace/out/index.html").is_file(),
+            # Once handed to the studio the site is in the workshop, and there
+            # is no export here: looking only here called every finished site
+            # unbuilt.
+            "has_preview": changed is not None or (d / "workspace/out/index.html").is_file(),
+            # The first version is finished and the studio has it. `stage` stays
+            # wherever the pipeline left it, often "verify".
+            "in_studio": changed is not None,
+            # Goes on the end of the picture's URL, so an edited site's card
+            # is not yesterday's picture from the browser's cache.
+            "thumb_version": int(changed or 0),
             # Its own address, never the console's. Good for a day or two, so
             # read it afresh rather than keeping it.
             "preview_url": preview_link.url(d.name),
@@ -1059,7 +1070,8 @@ def _project_rows(user: auth.User) -> list[dict[str, Any]]:
             # Whether GET /projects/{id}/thumb can answer without launching a
             # browser. The console shows a card image either way; this only
             # tells it whether the first paint will be instant.
-            "thumb_ready": (d / "shots/thumb.png").is_file(),
+            "thumb_ready": (d / "shots" / ("studio-thumb.jpg" if changed is not None
+                                           else "thumb.png")).is_file(),
             # Whether a run is executing on this server right now. Without it
             # the console showed "Stopped at sources" over a run that was in
             # the middle of extracting sources.
@@ -1640,9 +1652,13 @@ def thumb(pid: str) -> FileResponse:
     nothing at all on repeat visits.
     """
     d = PROJECTS / pid
+    # A site in the workshop is photographed there; see `_studio_thumb`.
+    if _in_studio(pid):
+        return _studio_thumb(pid)
     cached = d / "shots" / "thumb.png"
+    headers = {"Cache-Control": "public, max-age=86400"}
     if cached.is_file():
-        return FileResponse(cached, headers={"Cache-Control": "public, max-age=86400"})
+        return FileResponse(cached, headers=headers)
 
     # NOT `shots/sections/desktop-s00.png`, tempting as it is. Section zero is
     # the nav — a 1440x90 strip — and a card is a 16:10 box, so object-cover
@@ -1656,11 +1672,46 @@ def thumb(pid: str) -> FileResponse:
         raise HTTPException(404, f"{pid} has no built export to shoot")
 
     from sparrow.capture import thumbnail
-    try:
-        thumbnail(out, cached)
-    except Exception as e:
-        raise HTTPException(503, f"could not render a thumbnail: {e}") from e
-    return FileResponse(cached, headers={"Cache-Control": "public, max-age=86400"})
+    with _THUMB:
+        try:
+            if not cached.is_file():
+                thumbnail(out, cached)
+        except Exception as e:
+            raise HTTPException(503, f"could not render a thumbnail: {e}") from e
+    return FileResponse(cached, headers=headers)
+
+
+# One at a time: the home screen asks for every card at once, and each picture
+# is a browser launch.
+_THUMB = threading.Lock()
+
+
+def _studio_thumb(pid: str) -> FileResponse:
+    """Taken by the workshop, which holds the live site, and kept until the site
+    changes. The listing's `thumb_version` changes with it, so a browser that
+    kept the old picture asks again."""
+    d = PROJECTS / pid
+    cached = d / "shots" / "studio-thumb.jpg"
+
+    def fresh() -> bool:
+        return (cached.is_file()
+                and cached.stat().st_mtime >= (d / "studio.json").stat().st_mtime)
+
+    with _THUMB:
+        if not fresh():
+            # Dated from before the shot: a change during it makes it stale.
+            began = time.time()
+            try:
+                picture = _workshop().still(pid)
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                cached.write_bytes(picture)
+                os.utime(cached, (began, began))
+            except (WorkshopError, httpx.HTTPError, HTTPException, OSError) as e:
+                if not cached.is_file():
+                    raise HTTPException(503, f"no picture of this site right now: {e}") from e
+                # The last picture beats none; not kept, so it is tried again.
+                return FileResponse(cached, headers={"Cache-Control": "no-store"})
+    return FileResponse(cached, headers={"Cache-Control": "private, max-age=86400"})
 
 
 @v1.get("/projects/{pid}/logs", tags=["artifacts"],
@@ -1714,6 +1765,14 @@ def _studio_ready(pid: str) -> Run:
 def _in_studio(pid: str) -> bool:
     """Has this project been handed to the workshop? Its copy is then the live one."""
     return (PROJECTS / pid / "studio.json").is_file()
+
+
+def _site_changed_at(pid: str) -> float | None:
+    """When a site in the studio last changed; None if it is not there."""
+    try:
+        return (PROJECTS / pid / "studio.json").stat().st_mtime
+    except OSError:
+        return None
 
 
 def _not_in_studio(pid: str, advancing: bool = False) -> None:
@@ -1809,6 +1868,8 @@ def studio_turn(pid: str, body: StudioTurn,
         try:
             for ev in events:
                 _studio_failed(pid, ev)
+                if ev.get("kind") == "done":
+                    gateway.site_changed(pid)
                 yield f"data: {json.dumps(ev)}\n\n"
         except (WorkshopError, OSError) as e:
             _studio_failed(pid, {"kind": "error", "text": str(e)})
@@ -1903,7 +1964,9 @@ def answer_followups(pid: str, body: FollowupAnswer,
                 yield f"data: {json.dumps(ev)}\n\n"
         except (WorkshopError, OSError) as e:
             yield f"data: {json.dumps({'kind': 'error', 'text': str(e)})}\n\n"
-        if ok:      # a failed turn leaves the questions open to answer again
+        if ok:
+            gateway.site_changed(pid)
+            # Only now: a failed turn leaves the questions open to answer again.
             agent_build.mark_followups(run, done)
 
     return StreamingResponse(sse(), media_type="text/event-stream")
@@ -2008,11 +2071,12 @@ def studio_restore(pid: str, body: StudioRestore) -> dict:
     refusal on a site with a single version."""
     _run_for(pid)
     try:
-        if body.checkpoint_id == "previous":
-            return _workshop().undo(pid)
-        return _workshop().restore(pid, body.checkpoint_id)
+        done = (_workshop().undo(pid) if body.checkpoint_id == "previous"
+                else _workshop().restore(pid, body.checkpoint_id))
     except WorkshopError as e:
         raise _relay(e)
+    gateway.site_changed(pid)
+    return done
 
 
 @v1.get("/projects/{pid}/studio/pages", tags=["studio"],

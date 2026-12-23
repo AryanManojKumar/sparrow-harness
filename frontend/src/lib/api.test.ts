@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { advance, listProjects, slugify, studioTurn, studioUndo } from "@/lib/api";
+import { advance, listProjects, projectStatus, slugify, studioTurn, studioUndo } from "@/lib/api";
 
 const API = "/api";
 
@@ -111,5 +111,19 @@ describe("slugify", () => {
 
   it("slugify_onlySymbols_fallsBackToProject", () => {
     expect(slugify("!!!")).toMatch(/^project-/);
+  });
+});
+
+describe("projectStatus", () => {
+  it("projectStatus_inTheStudio_isDoneWhateverStageWasRecorded", () => {
+    expect(projectStatus({ in_studio: true, stage: "verify" })).toBe("done");
+    expect(projectStatus({ in_studio: true, stage: "gate:preview" })).toBe("done");
+  });
+
+  it("projectStatus_notInTheStudio_followsTheRunAndTheStage", () => {
+    expect(projectStatus({ running: true, stage: "verify" })).toBe("running");
+    expect(projectStatus({ stage: "gate:design" })).toBe("waiting");
+    expect(projectStatus({ stage: "verify" })).toBe("stopped");
+    expect(projectStatus({ stage: "done" })).toBe("done");
   });
 });

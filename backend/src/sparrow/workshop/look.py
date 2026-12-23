@@ -199,6 +199,25 @@ def measure(export: Path, base: str, route: str = "/") -> dict:
             browser.close()
 
 
+def still(export: Path, base: str) -> bytes:
+    """The first screen of the home page as a small JPEG, for the console's card."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": WIDTH, "height": 900},
+                                    reduced_motion="reduce")
+            page.route("**/*", _server(export, base))
+            # The poster stands in. One old 40 MB clip made this take 28 seconds.
+            page.route(re.compile(r"\.(mp4|webm|mov)(\?|$)"), lambda r: r.abort())
+            page.goto(HOST + base + "/", wait_until="load")
+            page.wait_for_timeout(600)      # entrances; nothing below is seen
+            return base64.b64decode(_jpeg(page.screenshot()))
+        finally:
+            browser.close()
+
+
 def shoot(export: Path, base: str, routes: list[str]) -> list[dict]:
     """[{route, part, of, data}] — base64 JPEGs, top to bottom per route."""
     from playwright.sync_api import sync_playwright

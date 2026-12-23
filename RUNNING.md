@@ -504,12 +504,15 @@ What it checks and why, and the mistakes that already cost points: `frontend/AGE
 The workshop runs code a model wrote, and an agent that browses the internet. Keep it on
 its own machine, so an escape from its jail finds **no keys, no projects but site copies,
 and no way into the rest of your cloud**. Oracle's free tier allows this at $0: split the
-ARM allowance (4 OCPU / 24 GB) into two VMs.
+ARM allowance into two VMs. Since June 2026 that allowance is **2 OCPU / 12 GB in total**
+(it was 4 / 24), so each VM gets half of it. Builds have not been tried at this size yet:
+run one real build before inviting anyone. Size the VMs to fit from the start, because
+anything over the allowance may be shut down when the 30-day trial ends.
 
 ```
-office  (2 OCPU / 12 GB): console :3000, office :8000 (loopback), gateway :8001 (private IP)
+office   (1 OCPU / 6 GB): console :3000, office :8000 (loopback), gateway :8001 (private IP)
                           provider keys, Auth0 secret, projects/        ← Cloudflare Tunnel
-workshop (2 OCPU / 12 GB): workshop :8100, bwrap jails, workshop-data/, ONE shared node_modules
+workshop (1 OCPU / 6 GB): workshop :8100, bwrap jails, workshop-data/, ONE shared node_modules
                           no keys, no public IP
 ```
 

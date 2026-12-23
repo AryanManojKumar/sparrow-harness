@@ -276,7 +276,7 @@ GET /v1/projects?limit=50
   "next_cursor": "WzE3ODc3NTU0MTIuNywgImktd2FudC…" }
 ```
 
-Newest first, by blackboard mtime — a dozen projects in directory order buries the
+Newest first, by the last change to the blackboard or the site — a dozen projects in directory order buries the
 one that was just being worked on.
 
 **Paging.** `limit` is 1–200 (default 50). Pass `next_cursor` back as `cursor` for the
@@ -290,8 +290,13 @@ report the id written INSIDE the blackboard, which a copied project inherits fro
 its original: `_assetgate-live` listed itself as `crossborder-e2e`, two rows shared
 one id, and either one opened the wrong project.
 
-**`has_preview`** says whether `workspace/out/index.html` exists. A project with
+**`has_preview`** says whether there is a built site to show. A project with
 `false` has nothing to show yet — don't link its card to the preview.
+
+**`in_studio`** says the first version is finished and is edited in the studio now. Trust
+it over `stage`, which stays wherever the pipeline left it (often `verify`). Its card
+picture (`/thumb`) is retaken after each change; put `thumb_version` on the picture's URL
+so a browser does not keep the old one.
 
 **`readable: false`** means the blackboard predates a schema change. The row still
 carries `project_id`, `updated_at` and `has_preview`, because those are read
