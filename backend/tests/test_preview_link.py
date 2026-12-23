@@ -74,3 +74,17 @@ def test_the_server_check_wants_a_separate_domain(url, required):
     found = [m for m in preflight.office({**ENV, "SPARROW_PREVIEW_URL": url}, WEB)
              if m.what == "SPARROW_PREVIEW_URL"]
     assert [m.required for m in found] == [required]
+
+
+def test_only_listed_sites_open_without_signing_in(client, monkeypatch):
+    monkeypatch.delenv("SPARROW_AUTH")
+    monkeypatch.setenv("AUTH0_DOMAIN", "x.example")
+    monkeypatch.setenv("AUTH0_AUDIENCE", "a")
+    assert client.get("/showcase/lodge").status_code == 404, "nothing listed"
+    monkeypatch.setenv("SPARROW_SHOWCASE", "lodge=p1, gone=nope, bad=../p2,=p2,p2")
+    url = client.get("/showcase/lodge").json()["url"]
+    assert url == preview_link.url("p1")
+    key = urlsplit(url).hostname.split(".")[0]
+    assert client.get("/projects/p1/preview/", headers={preview_link.HEADER: key}).status_code == 200
+    for name in ("p1", "p2", "gone", "bad"):
+        assert client.get(f"/showcase/{name}").status_code == 404

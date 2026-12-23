@@ -1,0 +1,387 @@
+/* The landing page. Everything that moves is `transform` or `opacity`, worked
+ * out from `--p`, the reader's progress through a section, and `--mx`/`--my`,
+ * the cursor; components/welcome/scroll-progress.tsx writes all three.
+ *
+ * The page is complete without them: motion lives in the one media block at
+ * the end, and people who asked for less motion, or have no JavaScript, get
+ * the finished page laid flat and every step readable. */
+
+.welcome {
+  --dusk: oklch(0.8 0.12 72);
+  /* Core's own page colour, for the sheet its parts land on. */
+  --paper: oklch(0.994 0.002 90);
+  --paper-line: oklch(0.85 0.03 80);
+  --p: 0;
+  --mx: 0;
+  --my: 0;
+  position: relative;
+  overflow-x: clip;
+  background: var(--background);
+}
+
+.welcome-display {
+  font-family: var(--font-welcome), ui-serif, Georgia, serif;
+  letter-spacing: -0.025em;
+  line-height: 1.04;
+  text-wrap: balance;
+}
+
+.welcome-header {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 1.5rem clamp(1.5rem, 4vw, 4rem);
+}
+
+.welcome a:focus-visible,
+.film-toggle:focus-visible {
+  outline: 2px solid var(--dusk);
+  outline-offset: 4px;
+}
+
+.welcome-signin,
+.welcome-textlink {
+  padding-block: 0.6rem;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 0.4em;
+  transition: text-decoration-color 200ms;
+}
+.welcome-textlink {
+  text-decoration-color: oklch(1 0 0 / 35%);
+}
+.welcome-signin:hover,
+.welcome-textlink:hover {
+  text-decoration-color: var(--dusk);
+}
+
+/* ── film ─────────────────────────────────────────────────────────────── */
+
+.film {
+  position: absolute;
+  inset: 0;
+}
+.film-still,
+.film video {
+  object-fit: cover;
+  object-position: var(--focus, 50% 50%);
+}
+.film video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transition: opacity 900ms ease-out;
+}
+.film video[data-ready="true"] {
+  opacity: 1;
+}
+.film-toggle {
+  position: absolute;
+  right: clamp(1.5rem, 4vw, 4rem);
+  bottom: 2rem;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  border: 1px solid oklch(1 0 0 / 22%);
+  border-radius: 999px;
+  background: oklch(0.1 0.01 260 / 55%);
+  cursor: pointer;
+}
+
+/* ── hero ─────────────────────────────────────────────────────────────── */
+
+.hero {
+  position: relative;
+  min-height: max(100svh, 40rem);
+  perspective: 1400px;
+}
+.hero-frame {
+  --focus: 45% 50%;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  transform-origin: 50% 100%;
+}
+/* Holds the words on the dark side of the sky, and lets the film run out into
+ * the page below. */
+.hero-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(to top, var(--background), transparent 34%),
+    linear-gradient(to right, oklch(0.07 0.006 260 / 82%) 12%, transparent 60%);
+}
+.hero-copy {
+  position: absolute;
+  bottom: clamp(3.5rem, 11vh, 8rem);
+  left: clamp(1.5rem, 4vw, 4rem);
+  width: min(44rem, 52vw);
+}
+.hero-title {
+  font-size: clamp(2.5rem, 4.3vw, 4.75rem);
+}
+
+/* ── the page coming together ─────────────────────────────────────────── */
+
+.assembly-view {
+  display: grid;
+  gap: 3rem;
+  max-width: 90rem;
+  margin-inline: auto;
+  padding: 7rem clamp(1.5rem, 4vw, 4rem);
+}
+.assembly-step + .assembly-step {
+  margin-top: 3.5rem;
+}
+.assembly-step {
+  max-width: 27rem;
+}
+.assembly-page {
+  position: relative;
+  aspect-ratio: 1440 / 756;
+  background: var(--paper);
+  border-radius: 6px;
+}
+.assembly-layer {
+  position: absolute;
+}
+.assembly-layer img {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* ── the sites ────────────────────────────────────────────────────────── */
+
+.showcase {
+  padding-block: 9rem 4rem;
+  scroll-margin-top: 2rem;
+}
+.showcase-site {
+  padding: 6rem clamp(1.25rem, 4vw, 4rem);
+}
+.showcase-link {
+  display: block;
+  /* Never so tall that its caption falls off the screen. */
+  max-width: min(70rem, 112svh);
+  margin-inline: auto;
+  perspective: 1700px;
+}
+.showcase-screen {
+  display: block;
+  overflow: hidden;
+  aspect-ratio: 16 / 10;
+  border-radius: 10px;
+  box-shadow:
+    0 0 0 1px oklch(1 0 0 / 14%),
+    0 50px 120px -30px oklch(0.45 0.09 265 / 55%);
+}
+.showcase-screen img {
+  width: 100%;
+  height: auto;
+}
+.showcase-caption {
+  display: block;
+  margin-top: 2.5rem;
+}
+.showcase-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: 1.25rem;
+  color: var(--dusk);
+}
+.showcase-open svg {
+  transition: transform 200ms ease-out;
+}
+.showcase-link:hover .showcase-open svg {
+  transform: translate(3px, -3px);
+}
+
+/* ── the end ──────────────────────────────────────────────────────────── */
+
+.finale {
+  --focus: 50% 60%;
+  position: relative;
+  min-height: max(100svh, 38rem);
+}
+.finale .film {
+  mask-image: linear-gradient(to bottom, transparent, black 30%);
+}
+/* The words above the horizon and the button below it, so the sparrow leaves
+ * between them and is never behind either once it is small. */
+.finale-copy {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 13svh 1.5rem 20svh;
+  text-align: center;
+}
+.welcome-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.75rem 2rem;
+  padding: 2rem clamp(1.5rem, 4vw, 4rem);
+  font-size: 0.875rem;
+  color: var(--muted-foreground);
+}
+
+@media (min-width: 1024px) {
+  .assembly-view {
+    grid-template-columns: minmax(20rem, 27rem) 1fr;
+    align-items: center;
+    gap: 5rem;
+  }
+}
+
+/* Upright screens, phone or tablet: the sparrow flies above the words instead
+ * of beside them; a tall frame has no empty sky to its left. film.tsx picks the
+ * narrower film with the same query. */
+@media (max-aspect-ratio: 1/1) {
+  .hero-frame {
+    --focus: 68% 50%;
+    inset: 0 0 auto;
+    height: 62svh;
+  }
+  .hero-frame::after {
+    background: linear-gradient(to top, var(--background), transparent 45%);
+  }
+  .hero-copy {
+    right: 1.5rem;
+    bottom: 2.5rem;
+    width: auto;
+  }
+  .hero .film-toggle {
+    top: 5.5rem;
+    bottom: auto;
+  }
+}
+
+/* ── motion ───────────────────────────────────────────────────────────── */
+
+@media (prefers-reduced-motion: no-preference) and (scripting: enabled) {
+  /* The sky tips back and sinks away, as if the reader climbed out of it. */
+  .hero-frame {
+    transform: translate3d(0, calc(var(--p) * 18%), 0) rotateX(calc(var(--p) * 42deg))
+      scale(calc(1 - var(--p) * 0.22));
+    opacity: calc(1 - var(--p) * 0.75);
+    will-change: transform, opacity;
+  }
+  .hero .film {
+    transform: translate3d(calc(var(--mx) * -10px), calc(var(--my) * -6px), 0) scale(1.03);
+  }
+
+  .assembly {
+    height: 420vh;
+  }
+  .assembly-view {
+    position: sticky;
+    top: 0;
+    align-content: center;
+    height: 100vh;
+    height: 100svh;
+    padding-block: 0;
+  }
+
+  /* The steps share one place and take turns in it. `--from`/`--to` are where
+   * each fades in and out; the first is there from the start and the last stays. */
+  .assembly-steps ol {
+    display: grid;
+  }
+  .assembly-step {
+    --from: calc(var(--i) * 0.33 - 0.02);
+    --to: calc(var(--from) + 0.31 + max(0, var(--i) - 1));
+    --in: clamp(0, (var(--p) - var(--from)) * 16 + max(0, 1 - var(--i)), 1);
+    --out: clamp(0, (var(--to) - var(--p)) * 16, 1);
+    grid-area: 1 / 1;
+    align-self: center;
+    margin: 0 !important;
+    opacity: calc(var(--in) * var(--out));
+    transform: translate3d(0, calc((1 - var(--in)) * 2.5rem - (1 - var(--out)) * 2.5rem), 0);
+  }
+
+  .assembly-stage {
+    perspective: 2200px;
+  }
+  .assembly-page {
+    /* 1 = in pieces, 0 = a finished page; smoothstep, so nothing starts or
+     * stops abruptly. */
+    --t: clamp(0, (var(--p) - 0.12) / 0.66, 1);
+    --apart: calc(1 - var(--t) * var(--t) * (3 - 2 * var(--t)));
+    transform-style: preserve-3d;
+    transform: translate3d(calc(var(--apart) * -2%), calc(var(--apart) * 14%), 0)
+      rotateX(calc(var(--apart) * 56deg + var(--my) * -3deg))
+      rotateY(calc(var(--mx) * 4deg - (1 - var(--apart)) * 7deg))
+      rotateZ(calc(var(--apart) * -34deg)) scale(calc(1 - var(--apart) * 0.24));
+    will-change: transform;
+  }
+  .assembly-page {
+    box-shadow: 0 60px 140px -30px oklch(0.45 0.09 265 / 60%);
+  }
+  .assembly-layer {
+    --t: clamp(0, (var(--p) - 0.2 - var(--lands) * 0.09) / 0.24, 1);
+    --apart: calc(1 - var(--t) * var(--t) * (3 - 2 * var(--t)));
+    --u: calc(var(--apart) * var(--spread, 1) * 1px);
+    transform: translate3d(
+      calc(var(--u) * var(--x)),
+      calc(var(--u) * var(--y)),
+      calc(var(--u) * var(--z) + var(--order) * 0.4px)
+    );
+    will-change: transform;
+  }
+  /* While a part is in the air it carries its own piece of the page. */
+  .assembly-layer::before {
+    content: "";
+    position: absolute;
+    inset: -14px -18px;
+    border-radius: 6px;
+    background: var(--paper);
+    box-shadow: 0 0 0 1px var(--paper-line);
+    opacity: clamp(0, var(--apart) * 14, 1);
+  }
+  .assembly-layer[data-layer="photo"]::before {
+    inset: 0;
+  }
+
+  .showcase-screen {
+    /* Swings from one side to face the reader, then a little past. */
+    --swing: calc(0.52 - var(--p));
+    transform: rotateY(calc(var(--turn) * var(--swing) * 62deg + var(--mx) * 3deg))
+      rotateX(calc(var(--swing) * 26deg - var(--my) * 2deg))
+      scale(calc(1 - max(var(--swing), var(--swing) * -1) * 0.32));
+    will-change: transform;
+  }
+  .showcase-screen img {
+    transform: translate3d(0, calc(clamp(0, (var(--p) - 0.4) / 0.5, 1) * var(--travel) * -1%), 0);
+    will-change: transform;
+  }
+
+  @media (max-width: 1023px) {
+    .assembly {
+      height: 340vh;
+    }
+    .assembly-view {
+      grid-template-rows: auto auto;
+      gap: max(4.5rem, 14vw);
+    }
+    .assembly-stage {
+      order: -1;
+    }
+    .assembly-page {
+      --spread: 0.42;
+    }
+  }
+}

@@ -24,6 +24,7 @@ import {
   forwardPreview,
   forwardToOffice,
   officePath,
+  showcaseAddress,
 } from "@/lib/office";
 
 const OFFICE = "http://127.0.0.1:8000";
@@ -224,5 +225,25 @@ describe("office paths", () => {
   it("browserLocation_officeAddress_becomesThisOrigin", () => {
     expect(browserLocation(`${OFFICE}/projects/p1/preview/`)).toBe("/projects/p1/preview/");
     expect(browserLocation("/v1/projects/p1")).toBe("/api/v1/projects/p1");
+  });
+});
+
+describe("showcaseAddress", () => {
+  it("showcaseAddress_listedSite_returnsItsAddressWithoutASession", async () => {
+    const calls = stubOffice(Response.json({ url: "https://p-x.sites.example/" }));
+    expect(await showcaseAddress("umbra-flats")).toBe("https://p-x.sites.example/");
+    expect(calls[0].url).toBe(`${OFFICE}/showcase/umbra-flats`);
+    expect(calls[0].init.headers).toBeUndefined();
+  });
+
+  it("showcaseAddress_nameWithAPath_cannotReachAnotherRoute", async () => {
+    const calls = stubOffice(new Response(null, { status: 404 }));
+    expect(await showcaseAddress("../v1/projects")).toBeNull();
+    expect(calls[0].url).toBe(`${OFFICE}/showcase/..%2Fv1%2Fprojects`);
+  });
+
+  it("showcaseAddress_officeDown_returnsNull", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("refused")));
+    expect(await showcaseAddress("umbra-flats")).toBeNull();
   });
 });

@@ -6,8 +6,9 @@
  *    session cookie on activity. That is why the matcher is broad, /api
  *    included: an owner watching a 40-minute run makes API requests and
  *    navigates nowhere, and must not be signed out for it.
- * 2. A page requested without a session is sent to the login page, and back
- *    to where it was going afterwards. /api answers 401 itself instead
+ * 2. The landing page is for everyone, and is what a signed-out visitor to
+ *    `/` gets. Any other page requested without a session is sent to the login
+ *    page, and back to where it was going afterwards. /api answers 401 itself instead
  *    (`src/lib/office.ts`): a redirect is useless to `fetch`.
  *
  * 3. A built site's own address gets that site and nothing else.
@@ -28,18 +29,26 @@ export async function proxy(request: NextRequest) {
       ? NextResponse.next()
       : new NextResponse("Not found", { status: 404 });
   }
-  if (authOff()) return unframed(NextResponse.next());
+  if (authOff() || isPublic(pathname)) return unframed(NextResponse.next());
 
   const response = await auth0().middleware(request);
   if (pathname.startsWith("/auth/") || pathname.startsWith("/api/")) return response;
 
   const session = await auth0().getSession(request);
   if (!session) {
+    if (pathname === "/") {
+      return NextResponse.redirect(new URL("/welcome", request.nextUrl.origin));
+    }
     const login = new URL("/auth/login", request.nextUrl.origin);
     login.searchParams.set("returnTo", `${pathname}${search}`);
     return NextResponse.redirect(login);
   }
   return unframed(response);
+}
+
+/** The landing page, its pictures, the links to the sites it shows, the tab icon. */
+function isPublic(path: string): boolean {
+  return /^\/(welcome$|welcome\/|showcase\/|icon\.svg$)/.test(path);
 }
 
 /** No other site may show the console inside itself: a page laid over it could

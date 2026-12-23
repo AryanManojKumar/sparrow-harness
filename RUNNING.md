@@ -78,6 +78,7 @@ Copy `backend/.env.example` to `backend/.env`. Never commit it (it is gitignored
 | `SPARROW_TOTAL_DAILY_SPEND_USD` | no | the same for all users together, default 50 |
 | `SPARROW_UNCAPPED_USERS` | no | Auth0 user ids (comma-separated) without the per-user limits; the totals still apply |
 | `SPARROW_PREVIEW_URL` | on a server | where built sites are shown, each on `p-<key>.<this domain>` (§6.1). Default `http://localhost:3000` |
+| `SPARROW_SHOWCASE` | for the landing page | sites anyone may open without signing in: `umbra-flats=<project id>,kettle-kiln=<project id>`. Unset: "Open the site" leads back to the landing page |
 | `SPARROW_DAILY_IMAGES`, `SPARROW_DAILY_VIDEOS` | no | generated per user per rolling 24 h, default 40 and 4, `0` = off |
 | `SPARROW_TOTAL_DAILY_IMAGES`, `SPARROW_TOTAL_DAILY_VIDEOS` | no | the same for all users together, default 150 and 15 |
 | `SPARROW_MAX_PARALLEL_RUNS` | no | runs one user may have in flight, default 1 |

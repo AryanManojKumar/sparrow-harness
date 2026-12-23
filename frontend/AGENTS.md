@@ -174,6 +174,18 @@ serves nothing else. Rules:
   address.** Its code would run as the signed-in user. `/api` answers carry a `sandbox` CSP
   for this reason, and refuse requests another site's page made (`fromAnotherSite`).
 
+## The landing page (`/welcome`)
+
+What a signed-out visitor to `/` gets; public in `src/proxy.ts`, static, and it calls no API.
+
+- One client component writes scroll and cursor position to CSS variables; all movement is
+  `transform`/`opacity` in `welcome.css`, inside one `prefers-reduced-motion` block. The page
+  must stay complete without it.
+- Films load only after the page has, never before; the still is the LCP.
+- "Open the site" goes through `/showcase/<name>`, which looks up that day's preview address.
+  Only sites in the office's `SPARROW_SHOWCASE` open. The pictures in `public/welcome/` are
+  captures of the real sites: recapture them when a site changes.
+
 ## AI output is untrusted text
 
 Studio replies, idea cards, the interviewer's brief, drafted copy, anything a model wrote:

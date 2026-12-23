@@ -48,6 +48,17 @@ def url(pid: str) -> str | None:
     return f"{base.scheme}://{key}.{base.netloc}/projects/{pid}/preview/"
 
 
+def showcase() -> dict[str, str]:
+    """The sites anyone may open from the landing page, as {public name: project}.
+
+    `SPARROW_SHOWCASE=umbra-flats=<project id>,kettle-kiln=<project id>`. A list
+    the server's owner writes, not a flag on the project: `access.json`'s
+    `shared` shows a project to signed-in users, and must not quietly come to
+    mean the whole internet."""
+    pairs = (item.partition("=") for item in os.environ.get("SPARROW_SHOWCASE", "").split(","))
+    return {name.strip(): pid.strip() for name, _, pid in pairs if name.strip() and pid.strip()}
+
+
 def valid(pid: str, key: str) -> bool:
     today = int(time.time() // DAY)
     return any(k is not None and hmac.compare_digest(k.encode(), key.lower().encode())

@@ -140,6 +140,21 @@ export async function forwardPreview(request: NextRequest, key: string): Promise
   return new Response(withInspector(await res.text()), { status: 200, headers: res.headers });
 }
 
+/** Where a site on the landing page is open to anyone right now, or null when
+ *  the office does not list it (`SPARROW_SHOWCASE`) or cannot be reached. */
+export async function showcaseAddress(name: string): Promise<string | null> {
+  try {
+    const res = await fetch(`${OFFICE}/showcase/${encodeURIComponent(name)}`, {
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    const { url } = (await res.json()) as { url?: unknown };
+    return typeof url === "string" ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 async function relay(
   request: NextRequest,
   path: string,

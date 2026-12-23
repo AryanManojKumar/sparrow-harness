@@ -39,6 +39,7 @@ has one place to read the reason from.
 
 Not versioned, on purpose:
 
+    GET    /showcase/{name}                    a landing-page site's address (public)
     GET    /projects/{id}/preview/*           the built site. Its path is compiled
                                               into every export as `basePath`, so
                                               moving it would break every built site.
@@ -1550,6 +1551,19 @@ async def add_owner_image(pid: str, caption: str = Form(...),
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"asset_id": entry["id"], "stored": entry["upload"], "bytes": len(data)}
+
+
+@app.get("/showcase/{name}", tags=["artifacts"], dependencies=[Depends(_ip_limit)],
+         summary="Where a site on the landing page can be opened, no sign-in")
+def showcase_site(name: str) -> dict:
+    """Only the names in `SPARROW_SHOWCASE`. The address opens that one built
+    site, read-only, like any other preview link, and nothing else of the project."""
+    pid = preview_link.showcase().get(name)
+    url = (preview_link.url(pid) if pid and auth.PID.fullmatch(pid)
+           and (PROJECTS / pid / "blackboard.json").is_file() else None)
+    if url is None:
+        raise HTTPException(404, "no such showcase site")
+    return {"url": url}
 
 
 # HEAD as well as GET. A frontend checking "is there a preview here?" before

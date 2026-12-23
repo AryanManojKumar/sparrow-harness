@@ -46,6 +46,7 @@ const RUNS = QUICK ? { mobile: 1, desktop: 1 } : { mobile: 5, desktop: 3 };
 // honest growth of our own code, not for a library.
 const PAGES = [
   { name: "home", path: "/", budgetKB: 200 },
+  { name: "welcome", path: "/welcome", budgetKB: 200 },
   {
     name: "build",
     path: `/build?id=${PROJECT}&resume=1&preview=1`,

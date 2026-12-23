@@ -39,6 +39,7 @@ Every route is a resource under `/v1`, and the HTTP method says what happens to 
     GET    /v1/projects/{id}/studio/suggestions | pages
     GET    /v1/projects/{id}/followups         what the fast flow held back to ask
     POST   /v1/projects/{id}/followups         answer it — SSE stream
+    GET    /showcase/{name}                    {url} of a site listed in SPARROW_SHOWCASE; no sign-in
     GET    /projects/{id}/preview/*            the built site, served statically (NOT /v1)
     GET    /health                             the only route that needs no token
 
