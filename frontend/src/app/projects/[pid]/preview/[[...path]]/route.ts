@@ -1,23 +1,28 @@
 /**
  * The built site, at the path it was built for. Every export has
  * `basePath: /projects/<id>/preview` compiled in, so its pages, scripts and
- * images all ask for URLs under this path — they cannot be moved under /api.
+ * images all ask for URLs under this path.
  *
- * Served from this origin (same-origin with the console, so the preview's
- * address bar can follow the page the owner clicks to), through the same
- * forwarding as the API: the session is checked and the office is asked with
- * the owner's token. An iframe sends the cookie on its own; it could not have
- * sent a token. This replaces a rewrite in next.config.ts, which forwarded
- * blindly and could not add one.
+ * Served only on the site's own address (`src/lib/preview-host.ts`). On the
+ * console's address its code would run as the signed-in user, so there the same
+ * path — an old link or bookmark — opens the project in the workspace instead.
  */
 import type { NextRequest } from "next/server";
 
-import { forwardToOffice } from "@/lib/office";
+import { forwardPreview } from "@/lib/office";
+import { previewKey } from "@/lib/preview-host";
 
 export const dynamic = "force-dynamic";
 
 async function forward(request: NextRequest): Promise<Response> {
-  return forwardToOffice(request, request.nextUrl.pathname);
+  const key = previewKey(request);
+  if (key) return forwardPreview(request, key);
+  const id = encodeURIComponent(request.nextUrl.pathname.split("/")[2] ?? "");
+  // Relative, so it stays on whatever address the browser used.
+  return new Response(null, {
+    status: 307,
+    headers: { location: `/build?id=${id}&resume=1&preview=1` },
+  });
 }
 
 export const GET = forward;

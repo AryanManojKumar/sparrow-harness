@@ -15,7 +15,8 @@ from sparrow import alerts, preflight
 ENV = {"SPARROW_PROVIDER": "azure", "AZURE_APIM_KEY": "azure-key-value", "GATEWAY_SECRET": "g" * 32,
        "AZURE_APIM_BASE_URL": "https://x.example", "WORKSHOP_TOKEN": "w" * 32,
        "AUTH0_DOMAIN": "d", "AUTH0_AUDIENCE": "a", "ELEVENLABS_API_KEY": "e",
-       "SPARROW_ALERT_WEBHOOK": "https://discord.test/hook", "SPARROW_DAILY_SPEND_USD": "20"}
+       "SPARROW_ALERT_WEBHOOK": "https://discord.test/hook", "SPARROW_DAILY_SPEND_USD": "20",
+       "SPARROW_PREVIEW_URL": "https://sparrow-sites.example.net"}
 WEB = {"AUTH0_DOMAIN": "d", "AUTH0_CLIENT_ID": "c", "AUTH0_CLIENT_SECRET": "s",
        "AUTH0_SECRET": "x", "AUTH0_AUDIENCE": "a", "APP_BASE_URL": "https://sparrow.example"}
 

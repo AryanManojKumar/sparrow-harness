@@ -77,6 +77,7 @@ Copy `backend/.env.example` to `backend/.env`. Never commit it (it is gitignored
 | `SPARROW_DAILY_SPEND_USD` | no | LLM dollars per user per rolling 24 h, default 15, `0` = off. Checked before work starts, never during |
 | `SPARROW_TOTAL_DAILY_SPEND_USD` | no | the same for all users together, default 50 |
 | `SPARROW_UNCAPPED_USERS` | no | Auth0 user ids (comma-separated) without the per-user limits; the totals still apply |
+| `SPARROW_PREVIEW_URL` | on a server | where built sites are shown, each on `p-<key>.<this domain>` (§6.1). Default `http://localhost:3000` |
 | `SPARROW_DAILY_IMAGES`, `SPARROW_DAILY_VIDEOS` | no | generated per user per rolling 24 h, default 40 and 4, `0` = off |
 | `SPARROW_TOTAL_DAILY_IMAGES`, `SPARROW_TOTAL_DAILY_VIDEOS` | no | the same for all users together, default 150 and 15 |
 | `SPARROW_MAX_PARALLEL_RUNS` | no | runs one user may have in flight, default 1 |
@@ -388,12 +389,12 @@ to §3.5 on it as a normal user, with the repo cloned to e.g. `/srv/sparrow`.
 ### 6.1 One public port: the console
 
 Only the console faces the internet. It signs people in (§2.1), and its server forwards
-the API (`/api/…`) and site previews (`/projects/<id>/preview/…`) to the office on
-`127.0.0.1` with the user's token. The office is never routed to from outside — not its
+the API (`/api/…`) to the office on `127.0.0.1` with the user's token. The office is never routed to from outside — not its
 API, not its docs.
 
 ```
-https://demo.example.com/  → frontend  127.0.0.1:3000   (everything, including /api and previews)
+https://demo.example.com/       → frontend  127.0.0.1:3000   (the console and /api)
+https://*.demo-sites.example/   → frontend  127.0.0.1:3000   (built sites, nothing else)
                                   └──► office  127.0.0.1:8000   from the console's server only
 ```
 
@@ -415,6 +416,15 @@ to the logout URLs, and set `APP_BASE_URL=https://demo.example.com` in `frontend
 cd /srv/sparrow/frontend
 pnpm build
 ```
+
+**Built sites need a second domain.** Their code was written by a model for a stranger, so
+it must not share an address with the console, where it could act as whoever is signed in.
+Buy a cheap second domain, add a wildcard DNS record (`*.demo-sites.example`) pointing at
+the same frontend, and set `SPARROW_PREVIEW_URL=https://demo-sites.example` in
+`backend/.env`. A subdomain of the console's domain is not enough: a page there can set
+cookies for the console. Pass the original `Host` through; it is how the two are told
+apart. With Caddy, a wildcard certificate needs a DNS plugin; Cloudflare includes one.
+A preview link opens that one site, read-only, for anyone who has it, for one to two days.
 
 Behind Cloudflare Tunnel instead of Caddy, point the tunnel at `http://127.0.0.1:3000` and
 open no ports at all.

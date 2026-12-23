@@ -4,7 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { AlertTriangle, ArrowUpRight, Check, CircleDashed, Hourglass, Loader2 } from "lucide-react";
 
-import { isWaitingOnHuman, previewUrl, thumbUrl, type ProjectSummary } from "@/lib/api";
+import { isWaitingOnHuman, thumbUrl, type ProjectSummary } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 // The thumbnail is a still, served by GET /projects/{id}/thumb.
@@ -51,6 +51,7 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
     sections = 0,
     built = 0,
     has_preview,
+    preview_url,
     running,
     updated_at,
   } = project;
@@ -87,14 +88,14 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
   //   done | gate:preview  -> the built site, no API call at all
   //   gate:*               -> the workspace, which reads the open question
   //   anything else        -> the workspace, which offers Resume and waits
-  const goesToPreview = (isDone || stage === "gate:preview") && Boolean(has_preview);
+  const goesToPreview = (isDone || stage === "gate:preview") && has_preview && preview_url;
   const workspaceHref =
     `/build?id=${encodeURIComponent(project_id)}&resume=1` +
     // Saves the workspace guessing whether an export exists; without it a
     // resumed project sits on "Building preview…" with a finished site.
     (has_preview ? "&preview=1" : "");
-  const href = goesToPreview ? previewUrl(project_id) : workspaceHref;
-  const opensExternally = goesToPreview;
+  const href = goesToPreview ? preview_url : workspaceHref;
+  const opensExternally = Boolean(goesToPreview);
 
   // A still can 404 — a project built before the capture step, or one whose
   // export cannot be rendered. Falling back to the same panel the unbuilt
@@ -248,9 +249,10 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
           {isRunning ? "Watch it run" : needsYou ? "Answer the question" : "Open the workspace"}
         </Link>
       ) : (
-        has_preview && (
+        has_preview &&
+        preview_url && (
           <a
-            href={previewUrl(project_id)}
+            href={preview_url}
             target="_blank"
             rel="noreferrer"
             className="flex items-center justify-center gap-1 border-t border-border py-2 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover/card:opacity-100"

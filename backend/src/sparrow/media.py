@@ -38,6 +38,9 @@ _TOTALS = {
 RESERVE = {"image": 15, "video": 2}
 
 _LOCK = threading.Lock()
+# Appending is atomic on Linux and not on Windows, where two pictures recorded
+# at the same moment overwrote each other's line and one went uncounted.
+_WRITE = threading.Lock()
 # The claim the current job already holds, so the provider call does not count
 # the same picture twice.
 _CLAIM: ContextVar[dict | None] = ContextVar("sparrow_media_claim", default=None)
@@ -70,7 +73,7 @@ def _ledger() -> Path:
 def _append(row: dict) -> None:
     try:
         _ledger().parent.mkdir(parents=True, exist_ok=True)
-        with _ledger().open("a", encoding="utf-8") as f:
+        with _WRITE, _ledger().open("a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
     except OSError as e:     # a full disk must not lose the picture being made
         telemetry.log_stage("media", "progress", f"usage not recorded: {e}")

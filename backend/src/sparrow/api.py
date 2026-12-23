@@ -75,7 +75,7 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from sparrow import auth, gateway, limits, media, telemetry
+from sparrow import auth, gateway, limits, media, preview_link, telemetry
 from sparrow.blackboard.schema import Blackboard, BuildStatus, Brief, Constraint
 from sparrow.orchestrator import Run, Stage
 from sparrow import steps
@@ -212,6 +212,17 @@ def _guard(request: Request, user: auth.User = Depends(auth.current_user)) -> au
     if writes and not auth.is_owner(user, d):
         raise HTTPException(403, "only the project's owner can change it")
     return user
+
+
+def _may_preview(request: Request, pid: str) -> None:
+    """The preview is opened by the key in its own address (`preview_link`),
+    which the console's server passes on. No key: the usual token."""
+    key = request.headers.get(preview_link.HEADER)
+    if key is None:
+        _guard(request, auth.current_user(request))
+    elif (not auth.PID.fullmatch(pid) or not preview_link.valid(pid, key)
+          or not (PROJECTS / pid / "blackboard.json").is_file()):
+        raise HTTPException(404, "this preview link has expired — open it again from Sparrow")
 
 
 # Every API route hangs off this. `app.include_router(v1)` is the last line of
@@ -1037,6 +1048,9 @@ def _project_rows(user: auth.User) -> list[dict[str, Any]]:
             "updated_at": f.stat().st_mtime,
             # What the UI needs to decide whether a card is clickable at all.
             "has_preview": (d / "workspace/out/index.html").is_file(),
+            # Its own address, never the console's. Good for a day or two, so
+            # read it afresh rather than keeping it.
+            "preview_url": preview_link.url(d.name),
             # Present is not the same as usable: an export built for a different
             # path serves a page whose images all 404. False here means the UI
             # should offer PUT /v1/projects/{id}/preview, not an iframe.
@@ -1177,6 +1191,7 @@ def get_project(pid: str) -> dict[str, Any]:
         # A link opened in a new tab has no card to say this; the console
         # needs it to show the built site instead of "Building preview…".
         "has_preview": _in_studio(pid) or (PROJECTS / pid / "workspace/out/index.html").is_file(),
+        "preview_url": preview_link.url(pid),
         "blackboard": bb.model_dump(mode="json"),
         "log": [{"stage": e.stage.value, "kind": e.kind, "message": e.message,
                  "cost": e.cost} for e in run.log[-60:]],
@@ -1530,7 +1545,7 @@ async def add_owner_image(pid: str, caption: str = Form(...),
 # 405 — which reads as "broken" rather than "not built yet". FastAPI derives the
 # HEAD response from the GET handler, so the body is never sent.
 @app.api_route("/projects/{pid}/preview/{path:path}", methods=["GET", "HEAD"],
-               tags=["artifacts"], dependencies=[Depends(_ip_limit), Depends(_guard)],
+               tags=["artifacts"], dependencies=[Depends(_ip_limit), Depends(_may_preview)],
                summary="The built site, static — drop in an iframe")
 def preview(request: Request, pid: str, path: str = "") -> Any:
     """Serve the static export under a per-project prefix.

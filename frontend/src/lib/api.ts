@@ -13,7 +13,7 @@
  *  cookie rides along, and the console's server adds the token. */
 const API_URL = "/api";
 /** Every API route is versioned. The preview is not: its path is compiled
- *  into each built site, so it stays at `/projects/{id}/preview/`. */
+ *  into each built site, and served on another address (`preview_url`). */
 const V1 = `${API_URL}/v1`;
 
 /** `fetch`, plus the one place a lapsed session is handled: a 401 means the
@@ -362,23 +362,8 @@ export function uploadAsset(
 }
 
 /**
- * The preview as the console's own origin serves it (a route that forwards
- * to the API with the owner's token). Same-origin is what lets the preview's
- * address bar follow the page the owner navigates to inside the site.
- */
-export function sitePreviewUrl(projectId: string): string {
-  return `/projects/${projectId}/preview/`;
-}
-
-/** The same address: there is only one way to reach a preview now, through
- *  this origin, so a link opened in a new tab carries the session too. */
-export function previewUrl(projectId: string): string {
-  return sitePreviewUrl(projectId);
-}
-
-/**
  * A still of the built page, for cards and for the workspace's pre-build
- * poster. Cheap and cached server-side — unlike `previewUrl`, which is a
+ * poster. Cheap and cached server-side — unlike the preview, which is a
  * whole live site and costs a page load every time it is mounted.
  */
 export function thumbUrl(projectId: string): string {
@@ -431,6 +416,9 @@ export type ProjectSummary = {
   built?: number;
   assets?: number;
   has_preview?: boolean;
+  /** The built site, on an address of its own. Good for a day or two: read
+   *  it afresh, never store it. */
+  preview_url?: string | null;
   /** Whether `thumbUrl` can answer without launching a browser first. */
   thumb_ready?: boolean;
   /** A run is executing on the server right now — follow it, don't offer Resume. */
@@ -495,6 +483,9 @@ export type ProjectDetail = {
   in_studio?: boolean;
   /** A built site exists to preview (or the studio holds it). */
   has_preview?: boolean;
+  /** The built site, on an address of its own. Good for a day or two: read
+   *  it afresh, never store it. */
+  preview_url?: string | null;
   spent: number;
   awaiting_gate: string | null;
   blackboard: {

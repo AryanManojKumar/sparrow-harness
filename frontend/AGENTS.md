@@ -55,7 +55,7 @@ The console **renders state and dispatches intent**. The office API (`backend/`,
 owns every stage, gate, decision, spend figure and piece of provenance; the console shows
 what the API returned and never infers it. It never talks to a model provider, the
 workshop or the gateway, and never holds a key. **The browser calls only this origin**
-(`/api/*`, previews at `/projects/{id}/preview/`); the console's server forwards to the
+(`/api/*`; built sites are on another, see The preview iframe); the console's server forwards to the
 office with the user's token (`src/lib/office.ts`). Server-only settings — `SPARROW_API_URL`,
 `AUTH0_*`, `SPARROW_AUTH` — are read in `src/lib/auth0.ts` and `src/lib/office.ts` and nowhere
 else. **No `NEXT_PUBLIC_*` variable exists, and none may be added for anything secret** —
@@ -154,20 +154,25 @@ A gate refusal (400) keeps the gate open with the reason on it.
 
 ## The preview iframe (the hard part)
 
-The built site is served same-origin through the rewrite in `next.config.ts`, so the
-address bar can follow it and **Select** can inspect it. Rules:
+The built site is served on **an address of its own**, `p-<key>.<preview domain>`, which the
+API returns as `preview_url`. One server answers both kinds of address
+(`src/lib/preview-host.ts`): the console's never serves a built site, and a preview address
+serves nothing else. Rules:
 
 - It is a **facade until user intent** (`useUserPresent` in `preview-pane.tsx`): booting
   the generated site on load cost 790 ms of blocked time and brought its own layout
   shift into ours.
-- Links into it come only from paths the API returned, under the project's preview base.
-- **Security, not yet solved:** same-origin means the generated site's JavaScript — which
-  a model wrote — runs with the console's privileges. It cannot read the session cookie
-  (HttpOnly) or a token (none exists in the browser), but it can read `sessionStorage`, and
-  a `fetch('/api/…')` from it carries the owner's cookie, so it **can call the API as the
-  signed-in owner**. Do not widen this (no tokens or secrets reachable from the page). The
-  fix is a separate preview origin and a `postMessage` inspector — the office/workshop
-  split applied to the browser.
+- Links into it come only from `preview_url` and paths the API returned.
+- **The console never reaches into the frame**; the browser would refuse. It talks to
+  `public/preview-inspector.js`, which the server adds to each previewed page, by
+  `postMessage`: which page is showing, Back, and **Select**.
+- **Everything the frame sends is untrusted** — the site's own code can send the same
+  messages. `readPreviewMessage` (`src/lib/preview-bridge.ts`) checks the window, the
+  origin and every field; a picked element counts only while Select is on. Add a message
+  there, never a second `message` listener.
+- **Never serve a built site, or any file from a project, as a page on the console's
+  address.** Its code would run as the signed-in user. `/api` answers carry a `sandbox` CSP
+  for this reason, and refuse requests another site's page made (`fromAnotherSite`).
 
 ## AI output is untrusted text
 
@@ -272,14 +277,13 @@ is not real. Close them deliberately, one per change. Counts measured 2026-11-18
 |---|---|
 | Flat `src/components/`; target is `features/home`, `features/workspace/{gates,studio,preview}`, `shared/ui`, `lib/api/*` | whole tree |
 | 7 files over 300 lines | studio-panel 1009, build-workspace 640, preview-pane 550, gate-panel 542, prompt-console 385, build-feed 341, lib/api.ts 566 |
-| 4 `eslint-disable … known debt` for `set-state-in-effect` / `refs` | `grep -rn "known debt" src` |
+| 3 `eslint-disable … known debt` for `set-state-in-effect` / `refs` | `grep -rn "known debt" src` |
 | Requests not cancellable (`AbortController` in 2 places) | lib/api.ts, lib/suggest.ts |
 | No single error mapper — error text built per call | lib/api.ts |
 | URL rule shown below the reference box, not beside Send | prompt-console.tsx |
 | 63 raw palette classes, 8 raw hex values | mostly status colours; preview window chrome |
 | Spend formatted as `toFixed(2)` and `toFixed(4)`; stage labels in two maps | workspace-tabs, build-feed, build-workspace |
 | Reference-site favicons fetched from `google.com/s2/favicons` (an external request that tells Google the reference domains) | favicon.tsx |
-| Generated preview runs same-origin | see The preview iframe |
 | Chat divider is pointer-only; no `aria-live` anywhere | build-workspace.tsx |
 | `motion` still in `package.json` though nothing imports it | package.json |
 | **`/build` mobile gated at 97, target 98.** True score ~97.5–98: after Next/React's own ~160 ms startup, the workspace's first full render is one more ~70–80 ms block (measured before any data is fetched). Close it by cutting that render, then set `minScore` back in `scripts/perf.mjs` | build-workspace.tsx, build-feed.tsx |

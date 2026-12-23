@@ -16,7 +16,7 @@ import {
   getSections,
   interview,
   getSitePages,
-  sitePreviewUrl,
+  type ProjectDetail,
   stopRun,
   type AssetPlanEntry,
   type BlackboardAsset,
@@ -27,7 +27,7 @@ import {
   type GateAnswer,
 } from "@/lib/api";
 import { BuildFeed } from "@/components/build-feed";
-import type { PickedElement } from "@/components/preview-pane";
+import type { PickedElement } from "@/lib/preview-bridge";
 // Lazy: each project needs at most two of these, and loading all four up
 // front cost /build its mobile score (see lazy-panels.tsx).
 import { BuildCanvas, GatePanel, PreviewPane, StudioPanel } from "@/components/lazy-panels";
@@ -87,6 +87,8 @@ export function BuildWorkspace() {
   const [gate, setGate] = useState<GateInfo | null>(null);
   const [directions, setDirections] = useState<Direction[] | null>(null);
   const [previewReady, setPreviewReady] = useState(false);
+  // The site's own address, from the API: its key changes daily.
+  const [siteUrl, setSiteUrl] = useState<string>();
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [stoppedStage, setStoppedStage] = useState<string | null>(null);
   // The page plan, for the live canvas. Written by `compose`, so it does not
@@ -304,6 +306,7 @@ export function BuildWorkspace() {
             );
             setMadeAssets(detail.blackboard?.assets ?? []);
             if (resumeHasPreview || detail.has_preview) setPreviewReady(true);
+            setSiteUrl(detail.preview_url ?? undefined);
             setStoppedStage(detail.stage ?? null);
             setInStudio(Boolean(detail.in_studio));
             if (!payload) {
@@ -483,7 +486,16 @@ export function BuildWorkspace() {
   }
 
   useEffect(() => {
-    if (previewReady) refreshPages();
+    if (!previewReady || !id) return;
+    refreshPages();
+    // Built while this page was open, so the project was never read here.
+    if (!siteUrl) {
+      getProject(id)
+        .then(inTransition((d: ProjectDetail) => setSiteUrl(d.preview_url ?? undefined)))
+        .catch(() => {
+          // the pane keeps its waiting label; a reload reads it again
+        });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [previewReady, id]);
 
@@ -611,7 +623,7 @@ export function BuildWorkspace() {
       navNonce={navNonce}
       onPick={studioActive ? (el) => setPicked((p) => [...p, el].slice(-5)) : undefined}
       ready={previewReady}
-      src={id && previewReady ? sitePreviewUrl(id) : undefined}
+      src={previewReady ? siteUrl : undefined}
       waitingLabel={
         phase === "interview"
           ? "Drafting the brief…"

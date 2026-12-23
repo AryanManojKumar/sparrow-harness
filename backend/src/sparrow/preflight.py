@@ -30,6 +30,7 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
@@ -140,6 +141,15 @@ def office(env: Mapping[str, str | None], console: Mapping[str, str | None]) -> 
                            "remove it from backend/.env and frontend/.env.local"))
     if "localhost" in setting(console, "APP_BASE_URL"):
         out.append(Missing("APP_BASE_URL", "still localhost; set the public https address"))
+    preview = (urlsplit(setting(env, "SPARROW_PREVIEW_URL")).hostname or "").lower()
+    app = (urlsplit(setting(console, "APP_BASE_URL")).hostname or "").lower()
+    if not preview or preview.endswith("localhost"):
+        out.append(Missing("SPARROW_PREVIEW_URL", "set the https address built sites are shown "
+                           "under in backend/.env, on a domain of its own"))
+    elif preview.split(".")[-2:] == app.split(".")[-2:]:
+        out.append(Missing("SPARROW_PREVIEW_URL", "shares a domain with APP_BASE_URL, so a built "
+                           "site can set cookies for the console; use a separate domain",
+                           required=False))
     if not setting(env, "SPARROW_ALERT_WEBHOOK"):
         out.append(Missing("SPARROW_ALERT_WEBHOOK", "nobody is told when something breaks",
                            required=False))

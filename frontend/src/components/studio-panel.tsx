@@ -43,7 +43,8 @@ import {
   type StudioSuggestion,
 } from "@/lib/api";
 import { FollowupsCard } from "@/components/followups-card";
-import { pageName, type PickedElement } from "@/components/preview-pane";
+import { pageName } from "@/components/preview-pane";
+import type { PickedElement } from "@/lib/preview-bridge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 

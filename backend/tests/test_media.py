@@ -124,6 +124,13 @@ def test_a_picture_is_counted_once_whoever_asked(monkeypatch):
     assert media.used(0.0, {"p1"}) == {"image": 1, "video": 1}
 
 
+def test_pictures_recorded_at_the_same_moment_are_all_counted():
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(16) as pool:
+        list(pool.map(lambda _: media.record("image", "p1"), range(300)))
+    assert media.used(0.0, {"p1"})["image"] == 300
+
+
 @pytest.mark.parametrize("how", [{"create_fails": True}, {"status": "failed"}])
 def test_a_failed_generation_uses_nothing(monkeypatch, how):
     _provider(monkeypatch, **how)

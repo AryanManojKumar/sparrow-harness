@@ -18,7 +18,13 @@ vi.mock("@/lib/auth0", () => ({
   }),
 }));
 
-import { browserLocation, clientIp, forwardToOffice, officePath } from "@/lib/office";
+import {
+  browserLocation,
+  clientIp,
+  forwardPreview,
+  forwardToOffice,
+  officePath,
+} from "@/lib/office";
 
 const OFFICE = "http://127.0.0.1:8000";
 
@@ -130,6 +136,56 @@ describe("forwardToOffice", () => {
     expect(res.headers.get("location")).toBe("/api/v1/projects/p1/runs/run_1");
     expect(res.headers.get("content-encoding")).toBeNull();
     expect(res.headers.get("server")).toBeNull();
+  });
+});
+
+describe("a built site and the console kept apart", () => {
+  const KEY = `p-${"a".repeat(32)}`;
+  const html = () =>
+    new Response("<html><head></head><body>hi</body></html>", {
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+
+  it("forwardToOffice_fromAnotherSitesPage_is403AndNeverCallsTheOffice", async () => {
+    const calls = stubOffice(Response.json({}));
+    for (const site of ["same-site", "cross-site"]) {
+      const res = await forwardToOffice(
+        request("/api/v1/projects/p1/runs", {
+          method: "POST",
+          headers: { "sec-fetch-site": site, cookie: "appSession=real" },
+        }),
+        "/v1/projects/p1/runs"
+      );
+      expect(res.status).toBe(403);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("forwardToOffice_neverServesABuiltSite", async () => {
+    const calls = stubOffice(html());
+    const res = await forwardToOffice(request("/x"), "/projects/p1/preview/");
+    expect(res.status).toBe(404);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("forwardToOffice_aFileOpenedOnItsOwn_cannotRunScripts", async () => {
+    stubOffice(html());
+    const res = await forwardToOffice(request("/api/x"), "/v1/projects/p1/files/evil.html");
+    expect(res.headers.get("content-security-policy")).toMatch(/^sandbox;/);
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  });
+
+  it("forwardPreview_sendsTheKeyAndNoToken_andAddsTheInspector", async () => {
+    const calls = stubOffice(html());
+    const res = await forwardPreview(request("/projects/p1/preview/"), KEY);
+    const sent = new Headers(calls[0].init.headers);
+    expect(sent.get("x-sparrow-preview-key")).toBe(KEY);
+    expect(sent.get("authorization")).toBeNull();
+    expect(await res.text()).toContain("preview-inspector.js");
+    expect(res.headers.get("content-security-policy")).toBe(
+      "frame-ancestors http://localhost:3000"
+    );
+    expect((await forwardPreview(request("/api/v1/projects"), KEY)).status).toBe(404);
   });
 });
 

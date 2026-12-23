@@ -13,14 +13,20 @@ import {
   Tablet,
 } from "lucide-react";
 
+import {
+  previewOrigin,
+  readPreviewMessage,
+  tellPreview,
+  type PickedElement,
+} from "@/lib/preview-bridge";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 
 type Device = "desktop" | "tablet" | "mobile";
 
 // The built site is a whole Next.js app — React, Motion, fonts, full-size
-// images — and the preview is same-origin, so all of it runs on THIS page's
-// main thread. Measured on a finished project: the console alone scores 98,
+// images. Measured when the preview still shared this page's origin and thread,
+// on a finished project: the console alone scores 98,
 // with the site booting in the frame on load it drops to 63–72 (790 ms of
 // blocked time, plus the generated page's own layout shifts, which Lighthouse
 // counts inside iframes). So the frame is a facade until the first sign of a
@@ -69,90 +75,6 @@ const DEVICE_WIDTH: Record<Device, number> = {
   mobile: 390,
 };
 
-/** An element the owner clicked in the preview, as the chat attaches it. */
-export type PickedElement = {
-  id: string;
-  /** The page it is on, under the site root: "/pricing/". */
-  page: string;
-  tag: string;
-  /** Its visible text, trimmed. */
-  text: string;
-  /** Short chip label: "h1 · Pricing for customer operations." */
-  label: string;
-  /** The top-level block of the page it sits in, described for the agent. */
-  block: string;
-  /** Its own markup, truncated — enough to find it in the source. */
-  html: string;
-};
-
-// Inline pieces (a line-wrapping <span> inside a heading, an icon's <path>)
-// are not what an owner means by "this": promote them to the nearest element
-// that is — the heading, paragraph, button, link or image they belong to.
-const MEANINGFUL =
-  "h1,h2,h3,h4,h5,h6,p,a,button,li,img,video,figure,blockquote,label,input,textarea,select,table";
-const INLINE = new Set([
-  "SPAN",
-  "STRONG",
-  "EM",
-  "B",
-  "I",
-  "SMALL",
-  "BR",
-  "SUP",
-  "SUB",
-  "MARK",
-  "path",
-  "svg",
-  "g",
-  "use",
-  "circle",
-  "rect",
-  "line",
-  "polyline",
-]);
-
-function meaningful(el: Element): Element {
-  if (!INLINE.has(el.tagName)) return el;
-  return el.closest(MEANINGFUL) ?? el.closest("div,section,header,footer,nav,article") ?? el;
-}
-
-function describe(el: Element, page: string): PickedElement {
-  const tag = el.tagName.toLowerCase();
-  const text = ((el as HTMLElement).innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-  const alt = el.getAttribute("alt") || el.getAttribute("aria-label") || "";
-  // The block: the ancestor that is a direct child of <main> (or <body>) —
-  // the section the generator built as one component.
-  let block: Element | null = el;
-  while (block && block.parentElement && !["MAIN", "BODY"].includes(block.parentElement.tagName)) {
-    block = block.parentElement;
-  }
-  let blockDesc = "the page";
-  if (block && block.parentElement) {
-    const siblings = Array.from(block.parentElement.children);
-    const n = siblings.indexOf(block) + 1;
-    const heading = block.querySelector("h1, h2, h3")?.textContent?.replace(/\s+/g, " ").trim();
-    blockDesc = `block ${n} of ${siblings.length} on the page (a <${block.tagName.toLowerCase()}>${
-      heading ? ` whose heading reads "${heading.slice(0, 90)}"` : ""
-    })`;
-  }
-  const html = el.outerHTML.replace(/\s+/g, " ").slice(0, 1200);
-  const shown = (
-    text ||
-    alt ||
-    (tag === "img" ? el.getAttribute("src")?.split("/").pop() : "") ||
-    ""
-  ).slice(0, 60);
-  return {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    page,
-    tag,
-    text: text.slice(0, 400),
-    label: shown ? `${tag} · ${shown}` : tag,
-    block: blockDesc,
-    html,
-  };
-}
-
 /** "/" → "Home", "/pricing/" → "Pricing", "/blog/first-post/" → "Blog / First post". */
 export function pageName(path: string): string {
   const parts = path.split("/").filter(Boolean);
@@ -176,8 +98,7 @@ export function PreviewPane({
   onPick,
 }: {
   ready: boolean;
-  /** The site's root, e.g. `/projects/{id}/preview/`. Same-origin with the
-   *  console (proxied by next.config), so the address bar can follow it. */
+  /** The site's root on its own address, as the API gave it (`preview_url`). */
   src?: string;
   waitingLabel?: string;
   /** Bumped by the owner of the pane when the site changed underneath it. */
@@ -202,14 +123,12 @@ export function PreviewPane({
   const [selecting, setSelecting] = useState(false);
   // Bumped on every frame load, so the inspector re-binds after navigation.
   const [loadTick, setLoadTick] = useState(0);
-  const pickRef = useRef(onPick);
-  // eslint-disable-next-line react-hooks/refs -- known debt, AGENTS.md › Known gaps
-  pickRef.current = onPick;
   const canPick = Boolean(onPick);
   const stageRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
 
   const base = (src ?? "").replace(/\/$/, "");
+  const origin = previewOrigin(src);
 
   useEffect(() => {
     if (!path) return;
@@ -229,98 +148,46 @@ export function PreviewPane({
     return () => ro.disconnect();
   }, [ready]);
 
-  // The inspector lives inside the site's own document (same-origin through
-  // the proxy): a highlight box follows the pointer, a click is captured
-  // before the site sees it — no link fires, no button runs — and the element
-  // is described for the chat. Escape leaves the mode.
+  // The site is on another origin, so it is spoken to, not reached into: the
+  // inspector inside it (public/preview-inspector.js) says which page is
+  // showing and what was clicked while Select is on.
+  useEffect(() => {
+    const onMessage = (e: MessageEvent<unknown>) => {
+      const m = readPreviewMessage(e, frameRef.current?.contentWindow, origin);
+      if (m?.type === "page") {
+        setCurrent(m.path);
+        // A new document starts with Select off.
+        setLoadTick((t) => t + 1);
+      }
+      // Only what the owner asked for: the site cannot attach things unasked.
+      if (m?.type === "picked" && selecting && onPick) {
+        onPick(m.element);
+        setSelecting(false);
+      }
+      if (m?.type === "cancel") setSelecting(false);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [origin, selecting, onPick]);
+
   useEffect(() => {
     if (!selecting || !canPick) return;
-    let doc: Document | null = null;
-    try {
-      doc = frameRef.current?.contentDocument ?? null;
-    } catch {
-      doc = null;
-    }
-    if (!doc?.body) return;
-    const d = doc;
-    const hl = d.createElement("div");
-    const tag = d.createElement("div");
-    hl.style.cssText =
-      "position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #818cf8;" +
-      "background:rgba(129,140,248,.10);border-radius:4px;transition:all 60ms ease-out;display:none";
-    tag.style.cssText =
-      "position:absolute;left:-2px;top:-22px;background:#818cf8;color:#fff;font:600 11px ui-monospace,monospace;" +
-      "padding:2px 6px;border-radius:4px 4px 4px 0;white-space:nowrap";
-    hl.appendChild(tag);
-    d.body.appendChild(hl);
-    const prevCursor = d.body.style.cursor;
-    d.body.style.cursor = "crosshair";
-
-    const move = (e: MouseEvent) => {
-      const el = e.target ? meaningful(e.target as Element) : null;
-      if (!el || el === d.body || el === d.documentElement) {
-        hl.style.display = "none";
-        return;
-      }
-      const r = el.getBoundingClientRect();
-      hl.style.display = "block";
-      hl.style.left = `${r.left}px`;
-      hl.style.top = `${r.top}px`;
-      hl.style.width = `${r.width}px`;
-      hl.style.height = `${r.height}px`;
-      tag.textContent = el.tagName.toLowerCase();
-      tag.style.top = r.top < 24 ? "100%" : "-22px";
-    };
-    const swallow = (e: Event) => {
-      e.preventDefault();
-      e.stopPropagation();
-    };
-    const click = (e: MouseEvent) => {
-      swallow(e);
-      const el = e.target ? meaningful(e.target as Element) : null;
-      if (!el || el === d.body) return;
-      const page = (() => {
-        const loc = d.location.pathname;
-        return base && loc.startsWith(base) ? loc.slice(base.length) || "/" : current;
-      })();
-      pickRef.current?.(describe(el, page));
-      setSelecting(false);
-    };
+    const frame = frameRef.current;
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") setSelecting(false);
     };
-    d.addEventListener("mousemove", move, true);
-    d.addEventListener("click", click, true);
-    d.addEventListener("mousedown", swallow, true);
-    d.addEventListener("keydown", key, true);
+    tellPreview(frame, origin, { type: "select", on: true });
     window.addEventListener("keydown", key);
     return () => {
-      d.removeEventListener("mousemove", move, true);
-      d.removeEventListener("click", click, true);
-      d.removeEventListener("mousedown", swallow, true);
-      d.removeEventListener("keydown", key, true);
       window.removeEventListener("keydown", key);
-      hl.remove();
-      d.body.style.cursor = prevCursor;
+      tellPreview(frame, origin, { type: "select", on: false });
     };
-  }, [selecting, loadTick, canPick, base, current]);
+  }, [selecting, loadTick, canPick, origin]);
 
   const width = DEVICE_WIDTH[device];
   const pad = 24;
   const scale = box.w ? Math.min(1, (box.w - pad * 2) / width) : 1;
   const frameH = box.h ? (box.h - pad * 2) / scale : 800;
-
-  function onFrameLoad() {
-    setLoadTick((t) => t + 1);
-    try {
-      const loc = frameRef.current?.contentWindow?.location.pathname ?? "";
-      if (base && loc.startsWith(base)) setCurrent(loc.slice(base.length) || "/");
-    } catch {
-      // Cross-origin (an API URL rather than the proxied one): the address
-      // bar keeps showing the page that was asked for.
-      setCurrent(target);
-    }
-  }
 
   function go(p: string) {
     setMenuOpen(false);
@@ -399,13 +266,7 @@ export function PreviewPane({
           type="button"
           aria-label="Back"
           disabled={!live}
-          onClick={() => {
-            try {
-              frameRef.current?.contentWindow?.history.back();
-            } catch {
-              // frame not same-origin (direct API URL): Back is a no-op there
-            }
-          }}
+          onClick={() => tellPreview(frameRef.current, origin, { type: "back" })}
           className="flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
         >
           <ArrowLeft className="size-3.5" />
@@ -513,7 +374,9 @@ export function PreviewPane({
                 key={`${version}-${reloadKey}`}
                 src={frameSrc}
                 title="Site preview"
-                onLoad={onFrameLoad}
+                // `allow-same-origin` is the site's OWN origin, which is not
+                // ours. What this withholds is moving the whole tab elsewhere.
+                sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals"
                 className="shrink-0 origin-top-left border-0"
                 style={{ width, height: frameH - 28 / scale, transform: `scale(${scale})` }}
               />

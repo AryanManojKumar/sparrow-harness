@@ -10,7 +10,7 @@
  * What this buys, over the browser calling the office itself:
  * - the token never reaches browser JavaScript, so an XSS has nothing to steal;
  * - the office is never on the internet, so it cannot be probed directly;
- * - `<img>` and `<iframe>` work, because the cookie rides along on their own
+ * - `<img>` works, because the cookie rides along on its own
  *   requests where no code could have added an Authorization header.
  *
  * Server-side only. The route files under `src/app` call `forwardToOffice`;
@@ -19,14 +19,21 @@
 import type { NextRequest } from "next/server";
 
 import { auth0, authOff } from "@/lib/auth0";
+import {
+  fromAnotherSite,
+  previewHeaders,
+  servedOnPreviewHost,
+  withInspector,
+} from "@/lib/preview-host";
 
 /** Where the office listens. Server-side, never NEXT_PUBLIC_: the browser
  *  must not even learn the address. */
 const OFFICE = (process.env.SPARROW_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
 
-/** The only office paths reachable through here: the API, and site previews.
- *  Anything else on the office (its docs, its OpenAPI schema) stays on the box. */
-const FORWARDED = /^\/(v1\/|projects\/[a-z0-9][a-z0-9_-]{0,63}\/preview(\/|$))/;
+/** The only office paths reachable through the console's address. Built sites
+ *  have an address of their own (`forwardPreview`); the office's docs and
+ *  OpenAPI schema stay on the box. */
+const FORWARDED = /^\/v1\//;
 
 /** Request headers passed on. Not the cookie — the office never sees the
  *  session — and not any Authorization the browser sent: the only token the
@@ -103,23 +110,53 @@ async function bearer(): Promise<string | Response | null> {
 
 export async function forwardToOffice(request: NextRequest, path: string): Promise<Response> {
   if (!FORWARDED.test(path)) return problem(404, "Not Found", "no such route");
+  if (fromAnotherSite(request)) {
+    return problem(403, "Forbidden", "this request came from another website");
+  }
 
   const token = await bearer();
   if (token instanceof Response) return token;
 
-  const headers = new Headers();
+  const res = await relay(request, path, token ? { authorization: `Bearer ${token}` } : {});
+  // Projects hold files a model or a user made. Opened on their own from here,
+  // an HTML or SVG one must not run as the console.
+  res.headers.set(
+    "content-security-policy",
+    "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'"
+  );
+  res.headers.set("x-content-type-options", "nosniff");
+  return res;
+}
+
+/** A built site, for a request to its own address. The key in that address is
+ *  the permission, and the office checks it; no session is involved. */
+export async function forwardPreview(request: NextRequest, key: string): Promise<Response> {
+  const path = request.nextUrl.pathname;
+  if (!servedOnPreviewHost(path)) return problem(404, "Not Found", "no such page");
+  const res = await relay(request, officePath(path), { "x-sparrow-preview-key": key });
+  previewHeaders(res.headers);
+  const html = (res.headers.get("content-type") ?? "").startsWith("text/html");
+  if (request.method !== "GET" || res.status !== 200 || !html) return res;
+  return new Response(withInspector(await res.text()), { status: 200, headers: res.headers });
+}
+
+async function relay(
+  request: NextRequest,
+  path: string,
+  permission: Record<string, string>
+): Promise<Response> {
+  const headers = new Headers(permission);
   for (const name of REQUEST_HEADERS) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
-  if (token) headers.set("authorization", `Bearer ${token}`);
   const ip = clientIp(request);
   if (ip) headers.set("x-sparrow-client-ip", ip);
 
   const hasBody = request.method !== "GET" && request.method !== "HEAD";
   let upstream: Response;
   try {
-    upstream = await fetch(`${OFFICE}${officePath(path)}${request.nextUrl.search}`, {
+    upstream = await fetch(`${OFFICE}${path}${request.nextUrl.search}`, {
       method: request.method,
       headers,
       // Buffered rather than streamed: uploads are capped at 25 MB by the

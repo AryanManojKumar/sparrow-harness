@@ -42,6 +42,13 @@ Every route is a resource under `/v1`, and the HTTP method says what happens to 
     GET    /projects/{id}/preview/*            the built site, served statically (NOT /v1)
     GET    /health                             the only route that needs no token
 
+**A built site has an address of its own.** Project details and listing rows carry
+`preview_url`: `https://p-<key>.<preview domain>/projects/{id}/preview/`. The key is the
+permission — it opens that one project, read-only, for one to two days — so read the URL
+afresh rather than storing it. The console's server passes the key to the office as
+`X-Sparrow-Preview-Key`; the console's own address never serves a built site. It is null
+when `GATEWAY_SECRET` is not set.
+
 **The preview is not versioned, on purpose.** Its path is compiled into every built site
 as Next's `basePath`, so moving it would break every export that already exists.
 
