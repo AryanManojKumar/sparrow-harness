@@ -143,14 +143,18 @@ def office(env: Mapping[str, str | None], console: Mapping[str, str | None]) -> 
     if not setting(env, "SPARROW_ALERT_WEBHOOK"):
         out.append(Missing("SPARROW_ALERT_WEBHOOK", "nobody is told when something breaks",
                            required=False))
-    for name, who in (("SPARROW_DAILY_SPEND_USD", "per user"),
-                      ("SPARROW_TOTAL_DAILY_SPEND_USD", "across all users")):
+    for name, what in (("SPARROW_DAILY_SPEND_USD", "spending cap per user"),
+                       ("SPARROW_TOTAL_DAILY_SPEND_USD", "spending cap across all users"),
+                       ("SPARROW_DAILY_IMAGES", "image limit per user"),
+                       ("SPARROW_DAILY_VIDEOS", "video limit per user"),
+                       ("SPARROW_TOTAL_DAILY_IMAGES", "image limit across all users"),
+                       ("SPARROW_TOTAL_DAILY_VIDEOS", "video limit across all users")):
         try:
             off = bool(setting(env, name)) and float(setting(env, name)) <= 0
         except ValueError:
-            off = False         # limits.py falls back to its default
+            off = False         # the code falls back to its default
         if off:
-            out.append(Missing(name, f"0 means no spending cap {who}", required=False))
+            out.append(Missing(name, f"0 means no {what}", required=False))
     return out
 
 

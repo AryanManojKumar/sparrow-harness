@@ -76,7 +76,9 @@ Copy `backend/.env.example` to `backend/.env`. Never commit it (it is gitignored
 | `SPARROW_BUILDER` | no | `agent` (default) or `sections` |
 | `SPARROW_DAILY_SPEND_USD` | no | LLM dollars per user per rolling 24 h, default 15, `0` = off. Checked before work starts, never during |
 | `SPARROW_TOTAL_DAILY_SPEND_USD` | no | the same for all users together, default 50 |
-| `SPARROW_UNCAPPED_USERS` | no | Auth0 user ids (comma-separated) without the per-user cap; the total still applies |
+| `SPARROW_UNCAPPED_USERS` | no | Auth0 user ids (comma-separated) without the per-user limits; the totals still apply |
+| `SPARROW_DAILY_IMAGES`, `SPARROW_DAILY_VIDEOS` | no | generated per user per rolling 24 h, default 40 and 4, `0` = off |
+| `SPARROW_TOTAL_DAILY_IMAGES`, `SPARROW_TOTAL_DAILY_VIDEOS` | no | the same for all users together, default 150 and 15 |
 | `SPARROW_MAX_PARALLEL_RUNS` | no | runs one user may have in flight, default 1 |
 
 The office reads `.env` **once at start**. `--reload` watches code, not `.env` — restart
@@ -467,8 +469,8 @@ Limits in the code (`backend/API.md` → *Limits*): per-IP and per-user request 
 run in flight per user (`SPARROW_MAX_PARALLEL_RUNS`), and daily LLM spending caps per user
 (`SPARROW_DAILY_SPEND_USD`, $15) and for everyone together (`SPARROW_TOTAL_DAILY_SPEND_USD`,
 $50), in `backend/.env`. They refuse new work and never stop a site being built. The provider
-caps above still matter: image and video generation are not metered in dollars, so the
-daily caps do not count them. Grant `build:sites` only to people you trust with that.
+caps above still matter: images and videos have no per-call price, so they are limited by
+count (`SPARROW_DAILY_IMAGES` and friends), not in dollars. Grant `build:sites` only to people you trust with that.
 
 ### 6.4 Before shipping a frontend change
 

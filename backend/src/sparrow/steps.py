@@ -2870,12 +2870,15 @@ def step_assets(run: Run) -> Iterator[Event]:
     pool = None
     if len(queue) > 1:
         from concurrent.futures import ThreadPoolExecutor
+        from contextvars import copy_context
 
         # Bounded. The provider publishes no concurrency ceiling, and a burst of
         # fifteen is how you find out it has one.
         pool = ThreadPoolExecutor(max_workers=int(
             os.environ.get("SPARROW_ASSET_WORKERS", "4")))
-        futures = {a["id"]: pool.submit(_produce, a) for a in queue}
+        # The context carries the project's name, so a picture made on another
+        # thread is logged and counted against the right site.
+        futures = {a["id"]: pool.submit(copy_context().run, _produce, a) for a in queue}
         yield Event(Stage.ASSETS, "progress",
                     f"{len(queue)} generations started {pool._max_workers} at a time")
 

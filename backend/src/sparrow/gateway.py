@@ -50,7 +50,7 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
-from sparrow import telemetry
+from sparrow import media, telemetry
 from sparrow.providers import (CACHE_READ_RATE, MODELS, PRICES, Tier,
                                azure_headers)
 
@@ -190,6 +190,7 @@ def normalize(body: dict, model: str) -> dict:
 # every agent call passes, so it records what each one used, per project.
 
 USAGE_LOG = Path(__file__).resolve().parents[3] / "logs" / "gateway-usage.jsonl"
+PROJECTS = Path(__file__).resolve().parents[3] / "projects"
 _usage_lock = threading.Lock()
 
 
@@ -575,15 +576,17 @@ def _as_png(data: bytes) -> bytes:
         return buf.getvalue()
 
 
-def _finish_asset(pid: str, kind: str, prompt: str, shape: str, name: str) -> None:
+def _finish_asset(pid: str, kind: str, prompt: str, shape: str, name: str,
+                  claim: dict | None = None) -> None:
     """Make the real asset and put it where the placeholder is. A failure leaves
     the placeholder: the page still builds, and the owner sees a flat slot
     instead of a broken one."""
     from sparrow import eleven
     from sparrow.workshop.client import Workshop
     try:
-        data = (eleven.generate(prompt, shape=shape) if kind == "image"
-                else eleven.motion(prompt, shape=shape))
+        with telemetry.trace(pid), media.holding(claim):
+            data = (eleven.generate(prompt, shape=shape) if kind == "image"
+                    else eleven.motion(prompt, shape=shape))
         note = ""
         if kind == "image":
             data = _as_png(data)
@@ -626,14 +629,21 @@ def generate_asset(pid: str, caps: str, args: dict, wait: bool = False) -> tuple
         return f"shape for {kind} must be one of {', '.join(_KIND_SHAPES[kind])}", True
     stem = re.sub(r"[^a-z0-9-]+", "-", str(args.get("filename", "")).lower()).strip("-")[:50]
     stem = stem or f"{kind}-{int(time.time())}"
+    claim, refused = media.claim(pid, kind, PROJECTS)
+    if refused:
+        return (f"{refused}, so no new {kind} can be made now. Do not call generate_asset for "
+                f"another {kind} in this change. Finish it with what is already in "
+                f"public/assets/ or without new imagery, and tell the owner in one plain "
+                f"sentence that this is why there is no new {kind}."), True
     try:
         # Reserved now; the workshop picks a free name if this one is taken.
         saved = Workshop().put_asset(pid, f"{stem}.{'png' if kind == 'image' else 'mp4'}",
                                      _placeholder(kind, shape))
     except WorkshopError as e:
+        media.refund(claim)
         return f"The {kind} could not be reserved: {e.detail}", True
     name = saved["path"].rsplit("/", 1)[-1]
-    job = (pid, kind, prompt[:2000], shape, name)
+    job = (pid, kind, prompt[:2000], shape, name, claim)
     if wait:
         _finish_asset(*job)
     else:

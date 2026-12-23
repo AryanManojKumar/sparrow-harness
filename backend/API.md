@@ -89,8 +89,10 @@ every refusal a `429` with `Retry-After` (and `RateLimit-Limit` / `-Remaining` /
 | **runs in flight** | signed-in user | `SPARROW_MAX_PARALLEL_RUNS` (default 1). Attaching to your own run is free |
 | **LLM spend** | signed-in user | `SPARROW_DAILY_SPEND_USD` per rolling 24 h (default $15, `0` = off) |
 | **LLM spend** | everyone together | `SPARROW_TOTAL_DAILY_SPEND_USD` per rolling 24 h (default $50, `0` = off) |
+| **generated images / videos** | signed-in user | `SPARROW_DAILY_IMAGES` / `SPARROW_DAILY_VIDEOS` per rolling 24 h (default 40 / 4, `0` = off) |
+| **generated images / videos** | everyone together | `SPARROW_TOTAL_DAILY_IMAGES` / `SPARROW_TOTAL_DAILY_VIDEOS` per rolling 24 h (default 150 / 15, `0` = off) |
 
-Accounts listed in `SPARROW_UNCAPPED_USERS` skip the per-user cap, never the total.
+Accounts listed in `SPARROW_UNCAPPED_USERS` skip the per-user caps, never the totals.
 
 The spending caps are summed from the logs, so they survive a restart. Once one is reached,
 a new brief, run, studio turn or follow-up is refused. **Work already started is never
@@ -98,7 +100,12 @@ stopped, and a site whose first version is not finished may always continue** â€
 site has itself cost over $30, which closes the loophole of restarting one build forever. The
 total also sets aside $10 for each run in flight. The operator is alerted at 50%, 90% and
 100% of the total, and when one run passes $30. Image and video generation are not metered
-in dollars and do not count.
+in dollars, so they are counted instead (`logs/media-usage.jsonl`; a failed generation does
+not count). Past an image or video limit a new brief or a new site's run is refused, while
+**a site being built still gets its pictures**, up to one person's daily number for that one
+site. A studio turn is never refused for it: the agent's `generate_asset` tool says no, and
+the agent finishes the change without new imagery and tells the owner. Each run in flight
+sets aside 15 images and 2 videos of the total; the operator is alerted at 90% and 100%.
 
 The client IP comes from the console, which forwards it as `X-Sparrow-Client-IP` (from
 Cloudflare's `CF-Connecting-IP`, or the first `X-Forwarded-For` hop). The office believes

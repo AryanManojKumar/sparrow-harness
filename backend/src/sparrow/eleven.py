@@ -95,8 +95,10 @@ def _run(kind: str, payload: dict) -> bytes:
     instrumenting it here is what makes a four-minute video call visible in the
     run log instead of looking like a stall.
     """
-    from sparrow import telemetry
+    from sparrow import media, telemetry
 
+    # Counted once the provider accepts it, unless the caller already did.
+    claim = media.held()
     started = time.monotonic()
     model = payload.get("model_id", "?")
     prompt = str(payload.get("prompt", ""))
@@ -118,10 +120,13 @@ def _run(kind: str, payload: dict) -> bytes:
     try:
         res = _req(f"{BASE}/{kind}", payload)
     except Exception as e:
+        media.refund(claim)
         raise _fail(f"create failed: {str(e)[:180]}") from e
     gid = res.get("id")
     if not gid:
+        media.refund(claim)
         raise _fail(f"{kind}: no generation id in {json.dumps(res)[:200]}")
+    claim = claim or media.record(kind)
     telemetry.log_stage(kind, "progress", f"{kind} {gid} accepted by {model}")
 
     deadline = time.monotonic() + TIMEOUT
@@ -146,6 +151,7 @@ def _run(kind: str, payload: dict) -> bytes:
                 bytes_out=len(blob), generation_id=gid, **params)
             return blob
         if status in ("failed", "error"):
+            media.refund(claim)
             raise _fail(f"{kind} {gid} failed: {json.dumps(st)[:200]}")
         if time.monotonic() > deadline:
             raise _fail(f"{kind} {gid} still {status!r} after {TIMEOUT:.0f}s")

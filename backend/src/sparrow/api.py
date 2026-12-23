@@ -75,7 +75,7 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from sparrow import auth, gateway, limits, telemetry
+from sparrow import auth, gateway, limits, media, telemetry
 from sparrow.blackboard.schema import Blackboard, BuildStatus, Brief, Constraint
 from sparrow.orchestrator import Run, Stage
 from sparrow import steps
@@ -291,6 +291,7 @@ class _Live:
         self.pid = pid
         self.user = user        # who started it, for the parallel-run limit
         self.spent_at_start = _real_spend(pid)["total"]
+        self.media_at_start = media.used(0.0, {pid})
         self._costly_flagged = False
         # A run is a resource with its own URL. The id is what lets a client
         # start a run and then read ITS events, rather than "whatever is
@@ -494,6 +495,27 @@ def _check_money(user: auth.User) -> None:
         limits.check_total(spent, reserved)
 
 
+def _check_media(user: auth.User) -> None:
+    """Refuse a NEW site past the daily number of generated images or videos
+    (429): it would be built with holes where its pictures go. Studio edits are
+    not refused here — most need no new imagery, and the agent's tool says no
+    to the ones that do (`media.claim`)."""
+    since = time.time() - limits.DAY
+    if not limits.is_uncapped(user.sub):
+        kind = media.over(media.used(since, {d.name for d in _owned_dirs(user)}),
+                          media.user_limit)
+        if kind:
+            limits.refuse_media(kind, media.user_limit(kind))
+    reserved = dict.fromkeys(media.KINDS, 0)
+    for live in list(_LIVE.values()):
+        if not live.done and limits.first_version_underway(PROJECTS / live.pid):
+            made = media.used(0.0, {live.pid})
+            for k in media.KINDS:
+                reserved[k] += max(0, media.RESERVE[k] - (made[k] - live.media_at_start[k]))
+    if media.over(media.used(since), media.total_limit, reserved):
+        limits.refuse_total()
+
+
 def _spend_alert(spent: float, reserved: float, cap: float) -> None:
     """Warn at half and nine-tenths of the total cap, and when it is reached and
     people are being turned away: once a day each. About the total only — one
@@ -520,11 +542,7 @@ def _spend_alert(spent: float, reserved: float, cap: float) -> None:
 # about the site, on disk, not about the run.
 
 def _site_marks(pid: str) -> dict[str, float]:
-    try:
-        marks = json.loads((PROJECTS / pid / "first-version.json").read_text(encoding="utf-8"))
-        return marks if isinstance(marks, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return limits.site_marks(PROJECTS / pid)
 
 
 def _mark_site(pid: str, what: str) -> None:
@@ -532,7 +550,7 @@ def _mark_site(pid: str, what: str) -> None:
     if what in marks:
         return
     try:
-        (PROJECTS / pid / "first-version.json").write_text(
+        (PROJECTS / pid / limits.MARKS_FILE).write_text(
             json.dumps({**marks, what: time.time()}), encoding="utf-8")
     except OSError:
         pass    # worst case the caps apply to it again; the run itself is unaffected
@@ -547,8 +565,7 @@ def _first_version_ready(run: Run) -> bool:
 def _underway(pid: str) -> bool:
     """Its first version was let start and is not finished: no cap applies,
     unless it has already cost far more than a site should (`limits.COSTLY`)."""
-    marks = _site_marks(pid)
-    return ("started_at" in marks and "finished_at" not in marks
+    return (limits.first_version_underway(PROJECTS / pid)
             and _real_spend(pid)["total"] < limits.COSTLY)
 
 
@@ -867,6 +884,7 @@ def interview(body: InterviewRequest, user: auth.User = Depends(_guard)) -> dict
     better refused now than after correcting a brief that cannot be built.
     """
     _check_money(user)
+    _check_media(user)
     from sparrow.agents.interviewer import BriefDraft
 
     brief, constraints, assumed, confidence = BriefDraft().interview(body.prompt)
@@ -1191,6 +1209,7 @@ def start_run(pid: str, response: Response,
         with _MONEY:
             if not _underway(pid):
                 _check_money(user)
+                _check_media(user)
             busy = [l for l in _LIVE.values() if not l.done and l.user == user.sub]
             if len(busy) >= limits.max_parallel_runs():
                 raise limits.too_many(

@@ -171,6 +171,24 @@ RESERVE = 10.0
 COSTLY = 30.0
 
 
+# Written by the office when a site's build is let start, and when its first
+# version is ready. The gateway reads it too.
+MARKS_FILE = "first-version.json"
+
+
+def site_marks(project_dir: Path) -> dict[str, float]:
+    try:
+        marks = json.loads((project_dir / MARKS_FILE).read_text(encoding="utf-8"))
+        return marks if isinstance(marks, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def first_version_underway(project_dir: Path) -> bool:
+    marks = site_marks(project_dir)
+    return "started_at" in marks and "finished_at" not in marks
+
+
 def max_parallel_runs() -> int:
     try:
         return max(1, int(os.environ.get("SPARROW_MAX_PARALLEL_RUNS", "1")))
@@ -260,6 +278,17 @@ def check_total(spent_today: float, reserved: float) -> None:
     may still cost, reaches the cap. The figures are not the caller's business."""
     cap = total_daily_cap()
     if cap and spent_today + reserved >= cap:
-        raise HTTPException(429, "Sparrow is at its limit for today, so new sites and edits are "
-                                 "paused. Your work is safe — please try again in a few hours.",
-                            headers={"Retry-After": "3600"})
+        refuse_total()
+
+
+def refuse_total() -> None:
+    raise HTTPException(429, "Sparrow is at its limit for today, so new sites and edits are "
+                             "paused. Your work is safe — please try again in a few hours.",
+                        headers={"Retry-After": "3600"})
+
+
+def refuse_media(kind: str, limit: int) -> None:
+    raise HTTPException(429, f"You've reached your daily limit of {limit} generated {kind}{'' if limit == 1 else 's'}, so a "
+                             "new site can't be started yet. Your sites are safe, and you can "
+                             "still edit them. Try again once earlier work is a day old.",
+                        headers={"Retry-After": "3600"})
