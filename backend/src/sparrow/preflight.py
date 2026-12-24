@@ -141,6 +141,9 @@ def office(env: Mapping[str, str | None], console: Mapping[str, str | None]) -> 
                            "remove it from backend/.env and frontend/.env.local"))
     if "localhost" in setting(console, "APP_BASE_URL"):
         out.append(Missing("APP_BASE_URL", "still localhost; set the public https address"))
+    if (setting(env, "SPARROW_BUILDER") or "agent").lower() != "agent":
+        out.append(Missing("SPARROW_BUILDER", "only `agent` may build on a server; remove "
+                           "the line from backend/.env"))
     preview = (urlsplit(setting(env, "SPARROW_PREVIEW_URL")).hostname or "").lower()
     app = (urlsplit(setting(console, "APP_BASE_URL")).hostname or "").lower()
     if not preview or preview.endswith("localhost"):

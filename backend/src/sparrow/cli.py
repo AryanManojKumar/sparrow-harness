@@ -246,6 +246,8 @@ _TRANSIENT = re.compile(
 
 
 def _run_build(ws: Path, *, retry_transient: bool = True) -> tuple[bool, str]:
+    from sparrow.agent_build import refuse_office_build
+    refuse_office_build()
     r = subprocess.run(["pnpm", "build"], cwd=ws, capture_output=True, text=True)
     out = r.stdout + r.stderr
     if r.returncode != 0 and retry_transient and _TRANSIENT.search(out):

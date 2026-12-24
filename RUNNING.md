@@ -47,7 +47,8 @@ the backend runs inside a Linux VM — §4.
 
 Since the default builder is the agent (`SPARROW_BUILDER=agent`), the BUILD stage runs in
 the workshop too. **Without a working workshop, no new site gets built.** The older
-section-by-section builder (`SPARROW_BUILDER=sections`) does not need it.
+section-by-section builder (`SPARROW_BUILDER=sections`) does not need it, but only runs on
+your own machine with sign-in off.
 
 State is plain files, not a database: `projects/<id>/` (blackboard, uploads, logs, a real
 Next.js workspace) and `workshop-data/<id>/` (the workshop's copy, agent sessions, git
@@ -73,7 +74,7 @@ Copy `backend/.env.example` to `backend/.env`. Never commit it (it is gitignored
 | `GATEWAY_SECRET` | **yes** | 32+ random chars. Office signs agent tokens with it, gateway checks them. Generate: `openssl rand -hex 32` |
 | `WORKSHOP_TOKEN` | **yes** | 24+ random chars. Office sends it on every call to the workshop. Generate: `openssl rand -base64 32` |
 | `WORKSHOP_URL` | no | default `http://127.0.0.1:8100` |
-| `SPARROW_BUILDER` | no | `agent` (default) or `sections` |
+| `SPARROW_BUILDER` | no | `agent` (default) or `sections`. `sections` builds in the office, next to the keys, so it only works with `SPARROW_AUTH=off`: with sign-in on the office refuses to start |
 | `SPARROW_DAILY_SPEND_USD` | no | LLM dollars per user per rolling 24 h, default 15, `0` = off. Checked before work starts, never during |
 | `SPARROW_TOTAL_DAILY_SPEND_USD` | no | the same for all users together, default 50 |
 | `SPARROW_UNCAPPED_USERS` | no | Auth0 user ids (comma-separated) without the per-user limits; the totals still apply |

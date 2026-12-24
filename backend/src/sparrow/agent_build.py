@@ -40,6 +40,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+from sparrow import auth
 from sparrow.blackboard.schema import Blackboard
 from sparrow.orchestrator import Event, GateRequest, Halt, Run, Stage
 
@@ -64,6 +65,32 @@ reference's brand — its signature colours, logo treatment or distinctive type.
 
 def enabled() -> bool:
     return (os.environ.get("SPARROW_BUILDER") or "agent").lower() == "agent"
+
+
+class OfficeBuildRefused(RuntimeError):
+    pass
+
+
+def refuse_office_build() -> None:
+    """Raise if this office may not build a site itself. Called by everything
+    that would.
+
+    A build runs the site's code, a model wrote that code, and the office has
+    the provider keys in its environment and every project on its disk. The
+    workshop's jail is the place for it. Sign-in off means one person on their
+    own machine, where the old section builder is still of use.
+    """
+    if not auth.auth_disabled():
+        raise OfficeBuildRefused(
+            "the office does not build sites while sign-in is on: the build would run "
+            "model-written code next to the provider keys. The workshop builds them "
+            "(SPARROW_BUILDER=agent, the default)")
+
+
+def check_builder() -> None:
+    """At startup, so a wrong setting is found before a run is paid for."""
+    if not enabled():
+        refuse_office_build()
 
 
 def agent_designed(project_dir: Path) -> bool:

@@ -110,7 +110,8 @@ DOCS = (os.environ.get("SPARROW_DOCS", "").strip().lower() in {"1", "true", "on"
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
-    from sparrow import preflight
+    from sparrow import agent_build, preflight
+    agent_build.check_builder()
     preflight.report_at_startup()
     yield
 
@@ -960,6 +961,11 @@ def rebind(pid: str) -> dict[str, Any]:
     _not_in_studio(pid)
     if pid in _ADVANCING:
         raise HTTPException(409, "this project is advancing — wait for a gate")
+    from sparrow import agent_build
+    try:
+        agent_build.refuse_office_build()
+    except agent_build.OfficeBuildRefused as e:
+        raise HTTPException(409, str(e))
 
     changed = steps.rebind_preview(run)
     built = False
