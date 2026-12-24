@@ -1590,7 +1590,7 @@ def preview(request: Request, pid: str, path: str = "") -> Any:
         return _studio_preview(pid, path, request.headers.get("range"))
     base = (PROJECTS / pid / "workspace" / "out").resolve()
     target = (base / (path or "index.html")).resolve()
-    if not str(target).startswith(str(base)):      # no traversal out of the export
+    if not target.is_relative_to(base):            # no traversal out of the export
         raise HTTPException(403, "outside the preview root")
     if target.is_dir():
         target = target / "index.html"
@@ -1814,6 +1814,8 @@ def _studio_preview(pid: str, path: str, range_: str | None = None) -> Response:
         store.valid_pid(pid)
         r = _workshop().preview(pid, path, range_)
     except (WorkshopError, store.StoreError) as e:
+        if getattr(e, "status", None) == 404:      # an address outside this site
+            raise HTTPException(404, "no such page")
         raise HTTPException(502, f"studio preview unavailable: {e}")
     except httpx.HTTPError as e:
         raise HTTPException(502, f"studio preview unavailable: {type(e).__name__}")

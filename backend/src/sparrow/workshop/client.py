@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import quote
 
 import httpx
 
@@ -22,6 +23,18 @@ class WorkshopError(RuntimeError):
         super().__init__(f"workshop {status}: {detail}")
         self.status = status
         self.detail = detail
+
+
+def _inside(value: str) -> str:
+    """`value` as part of an address below one project, and never above it.
+
+    httpx resolves `..` before it sends, with the office's token on the request:
+    a preview path of `../../other/workspace` downloaded another owner's site,
+    and a checkpoint id of `../../other/undo` undid it.
+    """
+    if "\\" in value or any(part in (".", "..") for part in value.split("/")):
+        raise WorkshopError(404, "no such address in this project")
+    return quote(value)
 
 
 class Workshop:
@@ -48,11 +61,11 @@ class Workshop:
 
     def info(self, pid: str) -> dict:
         with self._client() as c:
-            return self._check(c.get(f"/projects/{pid}")).json()
+            return self._check(c.get(f"/projects/{_inside(pid)}")).json()
 
     def push(self, pid: str, workspace: Path) -> dict:
         with self._client(300) as c:
-            return self._check(c.put(f"/projects/{pid}/workspace", content=pack(workspace),
+            return self._check(c.put(f"/projects/{_inside(pid)}/workspace", content=pack(workspace),
                                      headers={"content-type": "application/gzip"})).json()
 
     def ensure(self, pid: str, workspace: Path) -> bool:
@@ -69,7 +82,7 @@ class Workshop:
 
     def put_dossier(self, pid: str, text: str) -> dict:
         with self._client() as c:
-            return self._check(c.put(f"/projects/{pid}/dossier", content=text.encode(),
+            return self._check(c.put(f"/projects/{_inside(pid)}/dossier", content=text.encode(),
                                      headers={"content-type": "text/markdown"})).json()
 
     def preview(self, pid: str, path: str, range_: str | None = None) -> httpx.Response:
@@ -83,67 +96,67 @@ class Workshop:
         played in the preview, and every one re-sent the whole file.
         """
         with self._client() as c:
-            return c.get(f"/projects/{pid}/preview/{path}",
+            return c.get(f"/projects/{_inside(pid)}/preview/{_inside(path)}",
                          headers={"Range": range_} if range_ else None)
 
     def pull(self, pid: str) -> bytes:
         with self._client(300) as c:
-            return self._check(c.get(f"/projects/{pid}/workspace")).content
+            return self._check(c.get(f"/projects/{_inside(pid)}/workspace")).content
 
     def build(self, pid: str) -> dict:
         with self._client(400) as c:
-            return self._check(c.post(f"/projects/{pid}/build")).json()
+            return self._check(c.post(f"/projects/{_inside(pid)}/build")).json()
 
     def put_asset(self, pid: str, name: str, data: bytes, replace: bool = False) -> dict:
         with self._client(120) as c:
-            return self._check(c.put(f"/projects/{pid}/assets/{name}", content=data,
+            return self._check(c.put(f"/projects/{_inside(pid)}/assets/{_inside(name)}", content=data,
                                      params={"replace": "true"} if replace else None,
                                      headers={"content-type": "application/octet-stream"})).json()
 
     def pages(self, pid: str) -> list[str]:
         with self._client() as c:
-            return self._check(c.get(f"/projects/{pid}/pages")).json()
+            return self._check(c.get(f"/projects/{_inside(pid)}/pages")).json()
 
     def links(self, pid: str) -> list[dict]:
         with self._client() as c:
-            return self._check(c.get(f"/projects/{pid}/links")).json()
+            return self._check(c.get(f"/projects/{_inside(pid)}/links")).json()
 
     def shots(self, pid: str, route: str = "/") -> list[dict]:
         with self._client(120) as c:
-            return self._check(c.get(f"/projects/{pid}/shots", params={"route": route})).json()
+            return self._check(c.get(f"/projects/{_inside(pid)}/shots", params={"route": route})).json()
 
     def still(self, pid: str) -> bytes:
         with self._client(120) as c:
-            return self._check(c.get(f"/projects/{pid}/still")).content
+            return self._check(c.get(f"/projects/{_inside(pid)}/still")).content
 
     def measure(self, pid: str, route: str = "/") -> dict:
         with self._client(180) as c:
-            return self._check(c.get(f"/projects/{pid}/measure",
+            return self._check(c.get(f"/projects/{_inside(pid)}/measure",
                                      params={"route": route})).json()
 
     def cancel(self, pid: str) -> bool:
         """Stop the project's running turn; True if one was running."""
         with self._client() as c:
-            return bool(self._check(c.post(f"/projects/{pid}/cancel")).json().get("stopped"))
+            return bool(self._check(c.post(f"/projects/{_inside(pid)}/cancel")).json().get("stopped"))
 
     def checkpoints(self, pid: str) -> list[dict]:
         with self._client() as c:
-            return self._check(c.get(f"/projects/{pid}/checkpoints")).json()
+            return self._check(c.get(f"/projects/{_inside(pid)}/checkpoints")).json()
 
     def undo(self, pid: str) -> dict:
         with self._client() as c:
-            return self._check(c.post(f"/projects/{pid}/undo")).json()
+            return self._check(c.post(f"/projects/{_inside(pid)}/undo")).json()
 
     def restore(self, pid: str, cid: str) -> dict:
         with self._client() as c:
-            return self._check(c.post(f"/projects/{pid}/restore/{cid}")).json()
+            return self._check(c.post(f"/projects/{_inside(pid)}/restore/{_inside(cid)}")).json()
 
     def turn(self, pid: str, message: str, llm_token: str,
              look: bool = True, fresh: bool = False,
              look_only: bool = False) -> Iterator[dict]:
         """Stream one studio turn's events."""
         with self._client(None) as c:
-            with c.stream("POST", f"/projects/{pid}/turns",
+            with c.stream("POST", f"/projects/{_inside(pid)}/turns",
                           json={"message": message, "llm_token": llm_token,
                                 "look": look, "fresh": fresh,
                                 "look_only": look_only}) as r:
