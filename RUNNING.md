@@ -571,6 +571,14 @@ so port 53 there stays allowed. The unit runs the script as root on every start,
 address is unreachable from inside a jail (`backend/src/sparrow/workshop/isolation.py`), so a
 firewall that was lost or never applied fails loudly instead of silently.
 
+**One site cannot take the whole machine.** Each project's jails are held to 3 GB of memory,
+1,000 processes and 3 GB of disk (`backend/src/sparrow/workshop/resources.py`; a normal build
+peaks at 0.8 GB). Past the memory limit the process that used the most is killed; past the disk
+limit the edit is stopped and undone. This needs a systemd of the `sparrow` user's own, which
+`setup-workshop.sh` turns on (`loginctl enable-linger sparrow`). On a server the workshop
+**refuses to start** without it; the log line `workshop limits:` says what is in force. On a
+laptop without it, the line says `OFF`.
+
 **Ports.** The gateway listens on the office's private address and accepts only the workshop;
 the workshop's port accepts only the office. The scripts set this on the machines, because
 Oracle's Ubuntu images refuse incoming ports themselves, whatever the network security groups
@@ -595,6 +603,7 @@ the gateway is reachable and the internet is not cut off.
 |---|---|---|
 | Studio message → `500`, office log `httpx.ConnectError: [Errno 61] Connection refused` in `_handover` | the workshop is not running | start it (§3.6) |
 | Workshop won't start: `WORKSHOP_TOKEN must be set (24+ characters)` | no `backend/workshop.env` (the workshop never reads `.env`) | §2: copy the token line into `workshop.env` |
+| Workshop won't start: `jails cannot be held to a memory limit` | the user has no systemd of its own | `sudo loginctl enable-linger sparrow`, then start it again |
 | Workshop won't start: `WORKSHOP_DEPS=… has no node_modules` | shared site deps not installed | §3.4 |
 | Gateway → `503 GATEWAY_SECRET is not set` | missing from `.env` | add it, **restart the office too** |
 | Studio / build → `500`, workshop log `FileNotFoundError: … 'bwrap'` | running the workshop on macOS | run the backend in the VM (§4) |

@@ -102,9 +102,16 @@ def open_page(root: Path, rel: str) -> tuple[BinaryIO, str]:
         return open_file(root, rel), rel
 
 
+# The workshop reads these whole, and code in the jail decides how long they are.
+MAX_TEXT = 20_000_000
+
+
 def read_text(root: Path, rel: str) -> str:
     with open_file(root, rel) as f:
-        return f.read().decode("utf-8", "replace")
+        data = f.read(MAX_TEXT + 1)
+    if len(data) > MAX_TEXT:
+        raise OSError(f"too large to read: {rel!r}")
+    return data.decode("utf-8", "replace")
 
 
 def is_file(root: Path, rel: str) -> bool:

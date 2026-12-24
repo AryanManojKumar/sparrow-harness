@@ -30,7 +30,7 @@ from html.parser import HTMLParser
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from sparrow.workshop import files
+from sparrow.workshop import files, resources
 from sparrow.workshop.jail import git_jail_argv
 
 _PID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -40,6 +40,9 @@ _PID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 EXCLUDE = ("node_modules", ".next", "out")
 
 MAX_ARCHIVE = 200_000_000
+# Before compression: an archive is held in memory here and by the office, and
+# gigabytes of zeros pack into almost nothing.
+MAX_UNPACKED = 600_000_000
 GIT_TIMEOUT = 120
 
 
@@ -237,6 +240,7 @@ def broken_links(export: Path, base: str) -> list[dict]:
 def pack(workspace: Path) -> bytes:
     """A gzipped tar of the workspace without dependencies or build output."""
     buf = io.BytesIO()
+    total = 0
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for folder, dirs, names in os.walk(workspace):
             at = Path(folder).relative_to(workspace)
@@ -253,7 +257,12 @@ def pack(workspace: Path) -> bytes:
                         tar.addfile(info)
                     else:
                         with files.open_file(workspace, rel) as f:
-                            tar.addfile(tar.gettarinfo(arcname=rel, fileobj=f), f)
+                            info = tar.gettarinfo(arcname=rel, fileobj=f)
+                            total += info.size
+                            if total > MAX_UNPACKED:
+                                raise StoreError("the site's files are too large to send "
+                                                 f"(over {MAX_UNPACKED // 1_000_000} MB)")
+                            tar.addfile(info, f)
                 except FileNotFoundError:
                     continue      # deleted, or swapped for a link, since it was listed
     return buf.getvalue()
@@ -347,7 +356,8 @@ def _run_git(proj: Project, *args: str) -> subprocess.CompletedProcess:
             "-c", "commit.gpgsign=false", "-c", f"core.excludesFile={proj.exclude}", *args]
     # The workshop is Linux only. Anywhere else this is a test, on its own files;
     # on Linux there is no way round the jail, missing bwrap included.
-    argv = (git_jail_argv(proj.workspace, proj.git_dir, proj.exclude, argv)
+    argv = (resources.limited(git_jail_argv(proj.workspace, proj.git_dir, proj.exclude, argv),
+                              proj.pid)
             if sys.platform == "linux" else ["git", *argv])
     try:
         return subprocess.run(argv, capture_output=True, text=True, errors="replace",
@@ -422,6 +432,22 @@ def reset_to(proj: Project, cid: str) -> None:
     """
     _git(proj, "clean", "-fdq")
     _git(proj, "read-tree", "-u", "--reset", cid)
+
+
+# What the agent and its builds leave outside the history; each is made again
+# when it is next needed.
+_REMADE = (".next", "out")
+
+
+def sweep(proj: Project) -> None:
+    """After a project went past its disk limit: remove what takes the space and
+    `reset_to` leaves alone. Nothing of the site itself."""
+    limit = resources.DISK_MB * 1_000_000 // 4
+    for folder in (*(proj.workspace / d for d in _REMADE), proj.home):
+        if sum(n for n, _ in resources.sizes(folder)) > limit:
+            shutil.rmtree(folder, ignore_errors=True)
+    proj.home.mkdir(exist_ok=True)
+    _run_git(proj, "prune", "--expire=now")     # files saved for a turn that was thrown away
 
 
 def squash_since(proj: Project, base: str, message: str) -> str | None:

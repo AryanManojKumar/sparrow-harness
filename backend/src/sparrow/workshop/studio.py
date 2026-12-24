@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterator
 
-from sparrow.workshop import files, look, store
+from sparrow.workshop import files, look, resources, store
 from sparrow.workshop.config import WorkshopConfig
 from sparrow.workshop.jail import JailMounts, jail_argv, launcher_script
 
@@ -141,10 +141,14 @@ def build(cfg: WorkshopConfig, proj: store.Project) -> dict:
                      [str(proj.workspace / "node_modules" / ".bin" / "next"), "build"], {})
     t0 = time.time()
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=BUILD_TIMEOUT)
+        r = subprocess.run(resources.limited(argv, proj.pid), capture_output=True, text=True,
+                           timeout=BUILD_TIMEOUT)
     except subprocess.TimeoutExpired:
         return {"ok": False, "seconds": BUILD_TIMEOUT, "log": "build timed out"}
     log = (r.stdout + r.stderr)[-6000:]
+    if r.returncode in (-9, 137) or (r.returncode and "SIGKILL" in log):
+        log += (f"\nThe build was killed. It most likely used more than its {resources.MEMORY_MB} "
+                "MB of memory: look for an endless loop or for data built without a limit.")
     return {"ok": r.returncode == 0, "seconds": round(time.time() - t0, 1), "log": log}
 
 
@@ -386,6 +390,7 @@ class Studio:
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
         self._cancelled: set[str] = set()
+        self._full: set[str] = set()       # stopped for going past their disk limit
         # Every runtime is started from this one thread, which lives as long as
         # the workshop. The jail runs with --die-with-parent, and Linux ties
         # that to the THREAD that spawned the process, not the process: started
@@ -393,6 +398,29 @@ class Studio:
         # turn ended, and the owner's next request hit a dead pipe (exit -9).
         self._spawner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dsh-spawn")
         threading.Thread(target=self._reap, daemon=True).start()
+        resources.watch(self._folders, self._disk_full)
+
+    def _folders(self, pid: str) -> list[Path]:
+        """What the jail can write. Not the history, which it cannot."""
+        if pid in self._full:
+            return []
+        proj = store.project(self.cfg.root, pid)
+        return [proj.workspace, proj.home]
+
+    def _disk_full(self, pid: str) -> None:
+        """Kill what is running. A turn then undoes itself, on its own thread;
+        with none running, only the space is taken back."""
+        turn = self.busy(pid)
+        if turn:
+            # Marked before the kill: the turn sees its runtime die, and must
+            # already know why. `_full` also keeps the watch off the undoing.
+            self._full.add(pid)
+            self._cancelled.add(pid)
+        resources.stop(pid)
+        self._close(pid)
+        if turn:
+            return
+        store.sweep(store.project(self.cfg.root, pid))
 
     def _lock(self, pid: str) -> threading.Lock:
         with self._guard:
@@ -417,7 +445,8 @@ class Studio:
             locked += (proj.dossier,)
         if locked:
             m = replace(m, readonly_over=locked)
-        proj.launcher.write_text(launcher_script(m, self.runtime, (TOKEN_ENV,)))
+        proj.launcher.write_text(launcher_script(m, self.runtime, (TOKEN_ENV,),
+                                                 resources.limited_shell(proj.pid)))
         proj.launcher.chmod(0o700)
         h = DeepSeekHarness(
             dsh_home=str(proj.home), cwd=str(proj.workspace), dsh_bin=str(proj.launcher),
@@ -636,9 +665,15 @@ class Studio:
                 if isinstance(e, Cancelled) or proj.pid in self._cancelled:
                     # Whatever the runtime's death raised, it was asked for.
                     self._close(proj.pid)
+                    full = proj.pid in self._full
                     store.reset_to(proj, base)
+                    if full:
+                        store.sweep(proj)
                     build(self.cfg, proj)   # the preview back to the last good site
-                    q.put({"kind": "error", "stopped": True,
+                    q.put({"kind": "error", "text":
+                           "this change filled the site's disk space, so it was stopped and "
+                           "undone. Your site is as it was"} if full else
+                          {"kind": "error", "stopped": True,
                            "text": "stopped on request — nothing from this turn was kept"})
                 elif isinstance(e, ModelUnavailable):
                     # The runtime is fine; only the model was not reachable. Keep it warm.
@@ -648,6 +683,7 @@ class Studio:
                     q.put({"kind": "error", "text": f"{type(e).__name__}: {e}"[:800]})
             finally:
                 self._cancelled.discard(proj.pid)
+                self._full.discard(proj.pid)
                 if (kept := self._live.get(proj.pid)) is not None:
                     kept.last_used = time.time()   # the turn ran on a copy
                 lock.release()

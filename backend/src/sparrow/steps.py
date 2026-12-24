@@ -2527,18 +2527,31 @@ def record_upload(run: Run, asset_id: str, filename: str, data: bytes) -> dict:
 
     from PIL import Image, UnidentifiedImageError
 
+    # The size is in the first few bytes, so it is known before the picture is
+    # opened into memory, where every later step holds several copies of it.
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            pixels = im.width * im.height
+            if pixels <= MAX_PIXELS:
+                im.verify()
+    except Image.DecompressionBombError:
+        pixels = MAX_PIXELS + 1
+    except (UnidentifiedImageError, OSError) as e:
+        raise ValueError(f"{filename} is not a readable image: {e}") from e
+    if pixels > MAX_PIXELS:
+        raise ValueError(f"{filename} has too many pixels (the most is "
+                         f"{MAX_PIXELS // 1_000_000} million). Please send a smaller version")
     name = f"{asset_id}{suffix}"
     (up / name).write_bytes(data)
-    try:
-        with Image.open(up / name) as im:
-            im.verify()
-    except (UnidentifiedImageError, OSError) as e:
-        (up / name).unlink(missing_ok=True)
-        raise ValueError(f"{filename} is not a readable image: {e}") from e
 
     entry["upload"] = name
     save_plan(run, plan)
     return entry
+
+
+# Above every phone's ordinary photo (48 to 50 million); a 25 MB file can hold
+# far more, and takes gigabytes once opened.
+MAX_PIXELS = 60_000_000
 
 
 def _logo_size(path: Path) -> tuple[int, int]:

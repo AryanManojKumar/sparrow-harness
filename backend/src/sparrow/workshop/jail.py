@@ -113,17 +113,20 @@ def git_jail_argv(workspace: Path, git_dir: Path, exclude: Path, args: list[str]
     return a + (["sh", "-c", _NO_NESTED_GIT, "git"] if "add" in args else ["git"]) + args
 
 
-def launcher_script(m: JailMounts, runtime: Path, passthrough: tuple[str, ...]) -> str:
+def launcher_script(m: JailMounts, runtime: Path, passthrough: tuple[str, ...],
+                    limits: str = "") -> str:
     """A shell script the DeepSeek SDK can exec as its `dsh` binary.
 
     The SDK launches `dsh_bin` with its own arguments and environment; this
     wraps that in the jail. Secrets in `passthrough` (the gateway token) are
     read from the launching environment at exec time, so they never sit in the
-    script on disk.
+    script on disk. `limits` goes before the jail (`resources.limited_shell`).
     """
     argv = jail_argv(m, [str(runtime)], {})
     cut = argv.index("--chdir")
     head = " ".join(shlex.quote(x) for x in argv[:cut])
     fwd = " ".join(f'--setenv {k} "${{{k}:?}}"' for k in ("DSH_HOME", *passthrough))
     tail = " ".join(shlex.quote(x) for x in argv[cut:])
-    return f'#!/bin/sh\nexec {head} {fwd} {tail} "$@"\n'
+    # systemd-run finds the user's systemd by this; the SDK may not pass it on.
+    where = 'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"\n' if limits else ""
+    return f'#!/bin/sh\n{where}exec {limits}{head} {fwd} {tail} "$@"\n'

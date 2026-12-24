@@ -38,7 +38,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from sparrow.workshop import files, store
+from sparrow.workshop import files, resources, store
 from sparrow.workshop.config import WorkshopConfig
 
 
@@ -77,6 +77,7 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
         from sparrow.workshop import isolation
         for f in isolation.enforce(cfg):
             print(f"workshop isolation: {f.line()}", flush=True)
+    print(f"workshop limits: {resources.enforce(cfg.require_isolation)}", flush=True)
     if studio is None:
         from sparrow.workshop.studio import Studio
         studio = Studio(cfg)
@@ -128,7 +129,10 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
 
     @app.get("/projects/{pid}/workspace", dependencies=guarded)
     def get_workspace(pid: str) -> Response:
-        return Response(store.pack(held(pid).workspace), media_type="application/gzip")
+        try:
+            return Response(store.pack(held(pid).workspace), media_type="application/gzip")
+        except store.StoreError as e:
+            raise HTTPException(413, str(e))
 
     @app.put("/projects/{pid}/dossier", dependencies=guarded)
     async def put_dossier(pid: str, request: Request) -> dict:

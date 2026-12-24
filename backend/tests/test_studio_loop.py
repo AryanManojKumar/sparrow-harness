@@ -238,7 +238,7 @@ def _studio_that_records_sessions(tmp_path, monkeypatch, replies):
     monkeypatch.setattr(look, "shoot", lambda export, base, routes: [])
     st = object.__new__(studio.Studio)
     st.cfg, st._live, st._locks = None, {}, {}
-    st._guard, st._cancelled = threading.Lock(), set()
+    st._guard, st._cancelled, st._full = threading.Lock(), set(), set()
     st._launch = lambda p, token: studio._Live(Harness(), None, token)
     return st, proj, opened
 

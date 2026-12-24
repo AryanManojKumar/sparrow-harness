@@ -25,6 +25,9 @@ if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
 fi
 
 create_user
+# Each jail is held to a memory limit by the user's own systemd, which has to run
+# without anyone signed in (backend/src/sparrow/workshop/resources.py).
+if has_systemd; then loginctl enable-linger "$APP_USER"; fi
 install_python "--extra workshop"
 
 say "The libraries every generated site shares"

@@ -547,7 +547,7 @@ def _studio_with_a_busy_agent(tmp_path, monkeypatch):
                         lambda cfg, p: builds.append("built") or {"ok": True, "log": ""})
     st = object.__new__(studio_mod.Studio)
     st.cfg, st._live, st._locks = None, {}, {}
-    st._guard, st._cancelled = threading.Lock(), set()
+    st._guard, st._cancelled, st._full = threading.Lock(), set(), set()
     st._launch = lambda p, token: studio_mod._Live(Harness(), Session(), token)
     return st, proj, working, builds
 

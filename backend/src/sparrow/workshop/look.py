@@ -16,12 +16,13 @@ from __future__ import annotations
 import base64
 import io
 import mimetypes
+import os
 import re
 from pathlib import Path
 
 from PIL import Image
 
-from sparrow.workshop import files
+from sparrow.workshop import files, store
 
 HOST = "http://studio.invalid"
 WIDTH = 1440
@@ -86,6 +87,8 @@ def _server(export: Path, base: str):
             except OSError:
                 continue
             with f:
+                if os.fstat(f.fileno()).st_size > store.MAX_ASSET:      # read whole, into memory
+                    return route.fulfill(status=404, body="too large")
                 return route.fulfill(body=f.read(), content_type=mimetypes.guess_type(name)[0]
                                      or "application/octet-stream")
         return route.fulfill(status=404, body="not found")
@@ -96,7 +99,8 @@ def _server(export: Path, base: str):
 def _walk(page) -> None:
     """Scroll the page through once so whileInView entrances settle."""
     height = page.evaluate("document.documentElement.scrollHeight")
-    for y in range(0, height, 900):
+    # The longest reference site is under 15,000 px; a page can claim any height.
+    for y in range(0, min(height, 90_000), 900):
         page.evaluate(f"window.scrollTo(0, {y})")
         page.wait_for_timeout(80)
     page.evaluate("window.scrollTo(0, 0)")

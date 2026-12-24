@@ -205,6 +205,24 @@ class Fidelity:
         return " · ".join(bits)
 
 
+# Larger than any screenshot (a 5K screen is 15 million). Repainting a region
+# lists its pixels one by one, at about a hundred bytes each.
+SCRUB_PIXELS = 20_000_000
+
+
+def _workable(png: bytes) -> bytes:
+    """The same picture, made smaller only if it is too large to repaint."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(png)) as im:
+        scale = (SCRUB_PIXELS / (im.width * im.height)) ** 0.5
+        if scale >= 1:
+            return png
+        out = io.BytesIO()
+        im.convert("RGB").resize((int(im.width * scale), int(im.height * scale))).save(out, "PNG")
+    return out.getvalue()
+
+
 def _as_png(image: bytes) -> bytes:
     """Whatever the user uploaded, as the one format every path here expects.
 
@@ -721,7 +739,7 @@ class Curator(Agent):
         repaints the rectangles it measured and touches nothing else, so an empty
         finding is a no-op by construction.
         """
-        png = _as_png(image)
+        png = _workable(_as_png(image))
         found = self._locate(png)
         if not found:
             return Scrub(png, [], self.transcribe(png))
