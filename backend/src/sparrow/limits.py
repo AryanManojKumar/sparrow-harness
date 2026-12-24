@@ -1,7 +1,7 @@
 """How much any one caller may ask for, and how much any one user may spend.
 
-The risk this exists for is money, not load: one signed-in user with
-`build:sites` pressing "go" in a loop spends $8–13 a run. So there are three
+The risk this exists for is money, not load: one signed-in user who may
+build, pressing "go" in a loop, spends $8–13 a run. So there are three
 layers, cheapest first:
 
 1. **Per-IP, before sign-in is checked.** A ceiling on raw requests, so a

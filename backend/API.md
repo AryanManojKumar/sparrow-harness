@@ -73,7 +73,7 @@ that does not match the schema (422) also carries the raw validation `errors` be
 | 202 | accepted, happening in the background (a run started, a stop asked for) |
 | 400 | the request is understood and refused — `detail` says why, in words to show |
 | 401 | no access token, or one that is expired, forged, or for another API — sign in again |
-| 403 | signed in, but not allowed: no `build:sites` for something that spends, or not the owner |
+| 403 | signed in, but not allowed: may not build (no `build:sites`, or blocked) for something that spends, or not the owner |
 | 404 | no such project, run, or route — **or a project you may not see** (same answer, on purpose) |
 | 409 | the project's state forbids it right now (a run in flight, a gate not open) |
 | 413 | an upload over 25 MB |
@@ -131,9 +131,12 @@ the console's server adds it (`frontend/src/lib/office.ts`).
 | | needs |
 |---|---|
 | read a project (GET) | its owner, or the project shared with `public_read` |
-| anything that spends or changes (every non-GET, and `GET …/studio/suggestions`, which calls a model) | the `build:sites` permission **and** being the project's owner |
-| create a project | `build:sites`. The creator becomes its owner (`projects/<id>/access.json`) |
+| anything that spends or changes (every non-GET, and `GET …/studio/suggestions`, which calls a model) | being allowed to build **and** being the project's owner |
+| create a project | being allowed to build. The creator becomes its owner (`projects/<id>/access.json`) |
 | list projects | returns only the ones you may read; `owned: false` marks a shared one |
+
+Allowed to build: the token carries `build:sites`, or `SPARROW_ANYONE_BUILDS=on` lets in
+everyone who is signed in. An account in `SPARROW_BLOCKED_USERS` never is.
 
 A project you may not read answers 404 exactly like one that does not exist, so project ids
 cannot be probed. Projects made before sign-in existed belong to `SPARROW_LEGACY_OWNER`, or

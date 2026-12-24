@@ -188,7 +188,8 @@ def _guard(request: Request, user: auth.User = Depends(auth.current_user)) -> au
 
     1. Who: `auth.current_user` checks the bearer token (401 without one).
     2. May they spend: anything that writes or calls a model needs the
-       `build:sites` permission (403). A viewer can look at what they may see.
+       `build:sites` permission, or SPARROW_ANYONE_BUILDS, and an account that
+       is not blocked (403). Anyone else can look at what they may see.
     3. Which project: a project the user may not read answers 404 — the same
        404 as one that does not exist, so ids cannot be probed. One they may
        read but do not own (a shared showcase) can be looked at, not changed.
@@ -202,6 +203,8 @@ def _guard(request: Request, user: auth.User = Depends(auth.current_user)) -> au
     limits.check_user(user.sub, request.method, request.url.path)
     writes = (request.method not in ("GET", "HEAD")
               or request.url.path.endswith(_SPENDING_GETS))
+    if writes and auth.is_blocked(user.sub):
+        raise HTTPException(403, "this account can no longer build or change sites")
     if writes and not user.can_build:
         raise HTTPException(403, "this account can look but not build — the project "
                                  f"owner has to grant it the {auth.BUILD} permission")

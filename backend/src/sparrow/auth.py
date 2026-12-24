@@ -30,7 +30,8 @@ from fastapi import HTTPException, Request
 
 # The one permission that spends money: creating projects, starting runs,
 # studio turns, model-written suggestions. Granted per user in Auth0 (RBAC on
-# the API, "Add Permissions in the Access Token" on). Everyone else can look.
+# the API, "Add Permissions in the Access Token" on), or to everyone who signs
+# in with SPARROW_ANYONE_BUILDS=on. Otherwise everyone else can only look.
 BUILD = "build:sites"
 
 # What a project id may be. The same rule as the workshop's (`store.valid_pid`)
@@ -49,7 +50,21 @@ class User:
 
     @property
     def can_build(self) -> bool:
-        return BUILD in self.permissions
+        return not is_blocked(self.sub) and (BUILD in self.permissions or anyone_builds())
+
+
+def anyone_builds() -> bool:
+    """Whether signing in is enough to build. Off unless switched on in so many
+    words: a typo must not open the operator's wallet. What strangers may then
+    spend is held by the daily caps (`limits`)."""
+    return os.environ.get("SPARROW_ANYONE_BUILDS", "").strip().lower() in {"1", "true", "on"}
+
+
+def is_blocked(sub: str) -> bool:
+    """Accounts that may not build or change anything, whatever else they were
+    granted. They can still sign in and look at their own sites."""
+    names = os.environ.get("SPARROW_BLOCKED_USERS", "").split(",")
+    return sub in {n.strip() for n in names if n.strip()}
 
 
 # Local development without Auth0. Owns everything, may do anything — the

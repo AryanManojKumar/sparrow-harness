@@ -8,7 +8,8 @@ project a verified user may see. What they hold:
 - no token, a bad token, or a token for someone else's API is a 401
 - a project you may not read is a 404 indistinguishable from one that does not
   exist, so ids cannot be probed
-- looking needs a valid token; spending needs `build:sites`; changing a
+- looking needs a valid token; spending needs `build:sites`, or the switch
+  that lets everyone build, and an account that is not blocked; changing a
   project needs to be its owner
 - the server fails closed: no Auth0 settings means nobody gets in
 """
@@ -221,21 +222,67 @@ def test_a_made_up_or_dotted_id_writes_no_log_outside_or_inside_projects(client,
 
 # ── spending ──────────────────────────────────────────────────────────────
 
-def test_a_viewer_can_look_but_not_spend(client, api, monkeypatch):
-    from sparrow import auth
-    monkeypatch.setattr(auth, "_jwks_client", lambda domain: _Keys())
+SPENDING = [
+    ("post", "/v1/projects/alices/runs", None),
+    ("post", "/v1/briefs", {"prompt": "a bakery"}),
+    ("post", "/v1/suggestions", {"q": "a bakery"}),
+    ("get", "/v1/projects/alices/studio/suggestions", None),
+]
+NEW_SITE = {"project_id": "fresh", "category": "a", "offering": "b", "audience": "c",
+            "tone": "d", "primary_action": "e"}
+
+
+def _refusals(client, headers) -> list[str]:
+    """What each request that spends money is told; all of them must be a 403."""
+    said = []
+    for method, path, body in SPENDING:
+        kw = {"json": body} if body is not None else {}
+        r = getattr(client, method)(path, headers=headers, **kw)
+        assert r.status_code == 403, (path, r.text)
+        said.append(r.json()["detail"])
+    return said
+
+
+@pytest.mark.parametrize("switch", [None, "", "off", "0", "false", "no", "onn"])
+def test_a_viewer_can_look_but_not_spend(client, monkeypatch, switch):
+    if switch is not None:
+        monkeypatch.setenv("SPARROW_ANYONE_BUILDS", switch)
     viewer = bearer(token(ALICE, perms=()))
     assert client.get("/v1/projects/alices", headers=viewer).status_code == 200
-    for method, path, body in [
-        ("post", "/v1/projects/alices/runs", None),
-        ("post", "/v1/briefs", {"prompt": "a bakery"}),
-        ("post", "/v1/suggestions", {"q": "a bakery"}),
-        ("get", "/v1/projects/alices/studio/suggestions", None),
-    ]:
-        kw = {"json": body} if body is not None else {}
-        r = getattr(client, method)(path, headers=viewer, **kw)
-        assert r.status_code == 403, (path, r.text)
-        assert "build:sites" in r.json()["detail"]
+    assert all("build:sites" in said for said in _refusals(client, viewer))
+
+
+def test_with_the_switch_on_anyone_signed_in_builds_but_only_their_own(client, api, monkeypatch):
+    monkeypatch.setenv("SPARROW_ANYONE_BUILDS", "on")
+    monkeypatch.setattr(api.steps, "make_workspace", lambda run, scaffold: None)
+    newcomer = bearer(token("auth0|new", perms=()))
+    r = client.post("/v1/projects", json=NEW_SITE, headers=newcomer)
+    assert r.status_code == 201, r.text
+    assert client.patch("/v1/projects/fresh", json={"public_read": True},
+                        headers=newcomer).status_code == 200
+    # Other people's: invisible if private, look-only if shared.
+    assert client.post("/v1/projects/alices/runs", headers=newcomer).status_code == 404
+    assert client.post("/v1/projects/bobs-demo/runs", headers=newcomer).status_code == 403
+
+
+def test_the_switch_does_not_let_in_someone_who_is_not_signed_in(client, monkeypatch):
+    monkeypatch.setenv("SPARROW_ANYONE_BUILDS", "on")
+    assert client.post("/v1/projects", json=NEW_SITE).status_code == 401
+    assert client.post("/v1/projects", json=NEW_SITE,
+                       headers=bearer(token(key=OTHER_KEY))).status_code == 401
+
+
+@pytest.mark.parametrize("perms", [(), ("build:sites",)])
+def test_a_blocked_account_can_look_but_not_build(client, monkeypatch, perms):
+    monkeypatch.setenv("SPARROW_ANYONE_BUILDS", "on")
+    monkeypatch.setenv("SPARROW_BLOCKED_USERS", f"github|someone, {ALICE} ,")
+    alice = bearer(token(ALICE, perms=perms))
+    assert client.get("/v1/projects/alices", headers=alice).status_code == 200
+    assert all("no longer" in said for said in _refusals(client, alice))
+    assert client.post("/v1/projects", json=NEW_SITE, headers=alice).status_code == 403
+    # Nobody else is affected.
+    assert client.patch("/v1/projects/bobs", json={"public_read": True},
+                        headers=bearer(token(BOB, perms=()))).status_code == 200
 
 
 # ── creating and sharing ──────────────────────────────────────────────────

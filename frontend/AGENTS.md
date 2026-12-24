@@ -209,7 +209,7 @@ Auth0, as a backend-for-frontend: **the browser never holds a token.**
 - A 401 from `/api` means the session lapsed. `call()` in `src/lib/api.ts` sends the page to
   login and back — that is the one place; screens never handle a 401 themselves.
 - Hiding a control from a viewer is presentation. The office decides: it answers 403 to a
-  user without `build:sites`, and 404 for a project the user may not see.
+  user who may not build (`backend/API.md`), and 404 for a project the user may not see.
 
 ## Security
 

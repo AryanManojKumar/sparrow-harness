@@ -65,6 +65,8 @@ def _signed_in_locally(monkeypatch):
     have to forge a JWT to reach it."""
     monkeypatch.setenv("SPARROW_AUTH", "off")
     monkeypatch.delenv("SPARROW_LEGACY_OWNER", raising=False)
+    monkeypatch.delenv("SPARROW_ANYONE_BUILDS", raising=False)
+    monkeypatch.delenv("SPARROW_BLOCKED_USERS", raising=False)
 
 
 def component_name(section_id: str) -> str:

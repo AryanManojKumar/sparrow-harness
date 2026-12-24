@@ -138,6 +138,8 @@ Never on a machine anyone else can reach.
 4. **User Management → Roles:** create `builder` with the `build:sites` permission, and
    assign it to yourself. Everyone else signs in as a viewer: they see only what is shared
    with them (`PATCH /v1/projects/{id}` with `{"public_read": true}`) and can start nothing.
+   To let everyone who signs in build instead, set `SPARROW_ANYONE_BUILDS=on` (below); the
+   role is then not needed.
 
 Then:
 
@@ -146,6 +148,8 @@ Then:
 | `backend/.env` | `AUTH0_DOMAIN` | your tenant, e.g. `sparrow.eu.auth0.com` |
 | `backend/.env` | `AUTH0_AUDIENCE` | the API identifier from step 1 |
 | `backend/.env` | `SPARROW_LEGACY_OWNER` | your own Auth0 user id (User Management → Users), so projects made before sign-in are yours. Unset, they belong to nobody |
+| `backend/.env` | `SPARROW_ANYONE_BUILDS` | `on`: everyone who signs in may build. Empty: only accounts with `build:sites` |
+| `backend/.env` | `SPARROW_BLOCKED_USERS` | Auth0 user ids, comma-separated, that may not build or change anything. They can still look |
 | `frontend/.env.local` | `AUTH0_DOMAIN`, `AUTH0_AUDIENCE` | the same two values |
 | `frontend/.env.local` | `AUTH0_CLIENT_ID`, `AUTH0_CLIENT_SECRET` | from the application in step 2. The secret goes only in this file |
 | `frontend/.env.local` | `AUTH0_SECRET` | `openssl rand -hex 32` — encrypts the session cookie |
@@ -484,7 +488,13 @@ run in flight per user (`SPARROW_MAX_PARALLEL_RUNS`), and daily LLM spending cap
 $50), in `backend/.env`. They refuse new work and never stop a site being built.
 Past a cap, a user may still finish one half-built site a day. The provider
 caps above still matter: images and videos have no per-call price, so they are limited by
-count (`SPARROW_DAILY_IMAGES` and friends), not in dollars. Grant `build:sites` only to people you trust with that.
+count (`SPARROW_DAILY_IMAGES` and friends), not in dollars.
+
+With `SPARROW_ANYONE_BUILDS=on`, these limits are all that stands between a stranger and the
+bill, so never set a daily cap to 0 (off) with it. The per-user cap does not stop one person
+with several accounts; the total does. To stop one person, add their Auth0 user id to
+`SPARROW_BLOCKED_USERS`; to stop everyone, clear `SPARROW_ANYONE_BUILDS`. Both are read when
+the office starts, and that restart interrupts any site being built; its owner can continue it.
 
 ### 6.4 Before shipping a frontend change
 
