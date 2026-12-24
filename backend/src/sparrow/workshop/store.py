@@ -8,7 +8,8 @@
 Checkpoints are git, with the git directory OUTSIDE the workspace. Inside it,
 the agent could rewrite or delete its own history with one bash call, and undo
 is the user's safety net against exactly the turns that went wrong. Outside,
-the jail cannot see it at all.
+the jail cannot see it at all. git itself runs in a jail of its own
+(`jail.git_jail_argv`), because the files it saves can tell it to run a program.
 
 A project id becomes a path, so it is validated before it touches the disk.
 Uploaded archives are extracted with tarfile's `data` filter, which refuses
@@ -19,13 +20,18 @@ office is trusted, but an archive is still bytes that name paths.
 from __future__ import annotations
 
 import io
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 from html.parser import HTMLParser
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+from sparrow.workshop import files
+from sparrow.workshop.jail import git_jail_argv
 
 _PID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -34,6 +40,7 @@ _PID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 EXCLUDE = ("node_modules", ".next", "out")
 
 MAX_ARCHIVE = 200_000_000
+GIT_TIMEOUT = 120
 
 
 class StoreError(ValueError):
@@ -62,6 +69,12 @@ class Project:
     @property
     def git_dir(self) -> Path:
         return self.dir / "checkpoints.git"
+
+    @property
+    def exclude(self) -> Path:
+        """What the history leaves out. Beside the git directory, not in it:
+        whatever git was made to run could have put a link there."""
+        return self.dir / "checkpoints.exclude"
 
     @property
     def launcher(self) -> Path:
@@ -98,7 +111,7 @@ def routes(export: Path) -> list[str]:
 
     Next's own error pages are not pages an owner made.
     """
-    if not export.is_dir():
+    if export.is_symlink() or not export.is_dir():
         return []
     out = []
     for html in export.rglob("index.html"):
@@ -127,23 +140,26 @@ def save_asset(proj: Project, name: str, data: bytes, replace: bool = False) -> 
         raise StoreError(f"invalid asset name {name!r}")
     if not data or len(data) > MAX_ASSET:
         raise StoreError("asset empty or too large")
-    folder = proj.workspace / "public" / "assets"
-    folder.mkdir(parents=True, exist_ok=True)
     stem, ext = name.rsplit(".", 1)
-    target, n = folder / name, 2
-    while target.exists() and not replace:
-        target, n = folder / f"{stem}-{n}.{ext}", n + 1
-    target.write_bytes(data)
-    rel = target.relative_to(proj.workspace).as_posix()
+    rel, n = f"public/assets/{name}", 2
+    while True:
+        try:
+            files.write(proj.workspace, rel, data, new=not replace)
+            break
+        except FileExistsError:
+            rel, n = f"public/assets/{stem}-{n}.{ext}", n + 1
+        except OSError as e:
+            raise StoreError(f"cannot save {rel}: {e.strerror or e}") from e
     # Into the built export too, when there is one. Generation finishes in the
     # background (gateway.generate_asset), so the real file often lands AFTER
     # the build that copied its placeholder into out/ — and the preview serves
     # out/. Mirroring it there puts the real image on the live preview without
     # a rebuild; the next build copies it again from public/ anyway.
     if proj.export.is_dir():
-        mirror = proj.export / rel.removeprefix("public/")
-        mirror.parent.mkdir(parents=True, exist_ok=True)
-        mirror.write_bytes(data)
+        try:
+            files.write(proj.workspace, f"out/{rel.removeprefix('public/')}", data)
+        except OSError:
+            pass          # the asset is saved; the next build puts it on the page
     return rel
 
 
@@ -185,9 +201,11 @@ def broken_links(export: Path, base: str) -> list[dict]:
     pages = routes(export)
     parsed: dict[str, _Links] = {}
     for route in pages:
-        html = export / route.strip("/") / "index.html" if route != "/" else export / "index.html"
         p = _Links()
-        p.feed(html.read_text(errors="replace"))
+        try:
+            p.feed(files.read_text(export.parent, f"{export.name}{route}index.html"))
+        except OSError:
+            continue
         parsed[route] = p
     base = base.rstrip("/")
     out: list[dict] = []
@@ -220,10 +238,24 @@ def pack(workspace: Path) -> bytes:
     """A gzipped tar of the workspace without dependencies or build output."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for p in sorted(workspace.iterdir()):
-            if p.name in EXCLUDE or p.name == ".git":
-                continue
-            tar.add(p, arcname=p.name)
+        for folder, dirs, names in os.walk(workspace):
+            at = Path(folder).relative_to(workspace)
+            if at == Path("."):
+                dirs[:] = [d for d in dirs if d not in EXCLUDE and d != ".git"]
+                names = [n for n in names if n not in EXCLUDE and n != ".git"]
+            for name in sorted(dirs) + sorted(names):
+                rel = (at / name).as_posix()
+                try:
+                    info = tar.gettarinfo(str(workspace / rel), arcname=rel)
+                    if info is None:                    # a socket
+                        continue
+                    if info.issym() or info.isdir():    # a link goes in as a link
+                        tar.addfile(info)
+                    else:
+                        with files.open_file(workspace, rel) as f:
+                            tar.addfile(tar.gettarinfo(arcname=rel, fileobj=f), f)
+                except FileNotFoundError:
+                    continue      # deleted, or swapped for a link, since it was listed
     return buf.getvalue()
 
 
@@ -263,9 +295,14 @@ def import_workspace(proj: Project, archive: bytes) -> None:
         sessions.rename(prev)
     if proj.turns.is_file():              # the turns' notes were about it too
         proj.turns.replace(proj.dir / "turns.prev.jsonl")
-    if not proj.git_dir.is_dir():
-        _git(proj, "init", "-q")
     _write_exclude(proj)
+    if not proj.git_dir.is_dir():
+        proj.git_dir.mkdir()         # the jail binds it, so it has to be there
+        try:
+            _git(proj, "init", "-q")
+        except StoreError:
+            shutil.rmtree(proj.git_dir, ignore_errors=True)
+            raise
     checkpoint(proj, IMPORTED)
 
 
@@ -282,9 +319,7 @@ def since_import(proj: Project, limit: int = 5) -> list[str]:
 def _write_exclude(proj: Project) -> None:
     # AGENTS.md is the office's to write, not part of the site: undoing a turn
     # must not roll back what the agent is told about the site.
-    exclude = proj.git_dir / "info" / "exclude"
-    exclude.parent.mkdir(parents=True, exist_ok=True)
-    exclude.write_text("".join(f"/{x}\n" for x in (*EXCLUDE, "AGENTS.md", "refs")))
+    proj.exclude.write_text("".join(f"/{x}\n" for x in (*EXCLUDE, "AGENTS.md", "refs")))
 
 
 def write_dossier(proj: Project, text: str) -> None:
@@ -298,17 +333,31 @@ def write_dossier(proj: Project, text: str) -> None:
     if rows:
         text += ("\n## Changes already made in the studio (newest first)\n\n"
                  + "\n".join(f"- {c['message']}" for c in rows[:30]) + "\n")
-    proj.dossier.write_text(text)
+    try:
+        files.write(proj.workspace, proj.dossier.name, text.encode())
+    except OSError as e:
+        raise StoreError(f"cannot write {proj.dossier.name}: {e.strerror or e}") from e
 
 
 # ── checkpoints ─────────────────────────────────────────────────────────────
 
+def _run_git(proj: Project, *args: str) -> subprocess.CompletedProcess:
+    argv = [f"--git-dir={proj.git_dir}", f"--work-tree={proj.workspace}",
+            "-c", "user.name=workshop", "-c", "user.email=workshop@localhost",
+            "-c", "commit.gpgsign=false", "-c", f"core.excludesFile={proj.exclude}", *args]
+    # The workshop is Linux only. Anywhere else this is a test, on its own files;
+    # on Linux there is no way round the jail, missing bwrap included.
+    argv = (git_jail_argv(proj.workspace, proj.git_dir, proj.exclude, argv)
+            if sys.platform == "linux" else ["git", *argv])
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, errors="replace",
+                              timeout=GIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise StoreError(f"git {args[0]}: timed out") from None
+
+
 def _git(proj: Project, *args: str) -> str:
-    r = subprocess.run(
-        ["git", f"--git-dir={proj.git_dir}", f"--work-tree={proj.workspace}",
-         "-c", "user.name=workshop", "-c", "user.email=workshop@localhost",
-         "-c", "commit.gpgsign=false", *args],
-        capture_output=True, text=True)
+    r = _run_git(proj, *args)
     if r.returncode != 0:
         raise StoreError(f"git {args[0]}: {r.stderr.strip() or r.stdout.strip()}")
     return r.stdout
@@ -331,9 +380,7 @@ def files_since(proj: Project, base: str) -> list[str]:
 def checkpoint(proj: Project, message: str) -> str | None:
     """Commit the workspace if anything changed. Returns the new id, or None."""
     _git(proj, "add", "-A")
-    has_head = subprocess.run(
-        ["git", f"--git-dir={proj.git_dir}", "rev-parse", "--verify", "-q", "HEAD"],
-        capture_output=True).returncode == 0
+    has_head = _run_git(proj, "rev-parse", "--verify", "-q", "HEAD").returncode == 0
     if has_head and not _git(proj, "diff", "--cached", "--name-only").strip():
         return None
     _git(proj, "commit", "-q", "-m", message[:200])

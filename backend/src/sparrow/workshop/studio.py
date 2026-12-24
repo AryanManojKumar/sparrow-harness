@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterator
 
-from sparrow.workshop import look, store
+from sparrow.workshop import files, look, store
 from sparrow.workshop.config import WorkshopConfig
 from sparrow.workshop.jail import JailMounts, jail_argv, launcher_script
 
@@ -117,8 +117,8 @@ def mounts(cfg: WorkshopConfig, proj: store.Project, *readonly: Path) -> JailMou
 
 # ── builds ──────────────────────────────────────────────────────────────────
 
-def _deps(pkg: Path) -> dict:
-    d = json.loads(pkg.read_text())
+def _deps(folder: Path) -> dict:
+    d = json.loads(files.read_text(folder, "package.json"))
     return {**d.get("dependencies", {}), **d.get("devDependencies", {})}
 
 
@@ -129,7 +129,11 @@ def build(cfg: WorkshopConfig, proj: store.Project) -> dict:
     node_modules is the scaffold's, so a package the agent added would be
     missing at build time and fail confusingly three screens down the log.
     """
-    if _deps(proj.workspace / "package.json") != _deps(cfg.deps / "package.json"):
+    try:
+        ours = _deps(proj.workspace)
+    except (OSError, ValueError) as e:
+        return {"ok": False, "seconds": 0, "log": f"package.json cannot be read: {e}"}
+    if ours != _deps(cfg.deps):
         return {"ok": False, "seconds": 0, "log":
                 "package.json dependencies differ from the shared install; "
                 "adding packages is not supported yet"}
@@ -402,12 +406,14 @@ class Studio:
         # renders FROM — the persistent user patch and the plugin manifest — it
         # only writes on first boot. Read-only after that, so nothing in the
         # jail can re-enable the plugin installer or add a plugin for next time.
-        profile = proj.home / "profiles" / "sdk"
-        locked = tuple(f for f in (profile / "cordis.patch.yml", profile / "package.json")
-                       if f.is_file())
+        # Real files only: bwrap follows a link, on the host, so a link here
+        # would bind whatever file it names into the jail.
+        locked = tuple(proj.home / f for f in ("profiles/sdk/cordis.patch.yml",
+                                               "profiles/sdk/package.json")
+                       if files.is_file(proj.home, f))
         # The dossier is the office's description of the site; the agent reads
         # it and must not be able to rewrite what it is told.
-        if proj.dossier.is_file():
+        if files.is_file(proj.workspace, proj.dossier.name):
             locked += (proj.dossier,)
         if locked:
             m = replace(m, readonly_over=locked)

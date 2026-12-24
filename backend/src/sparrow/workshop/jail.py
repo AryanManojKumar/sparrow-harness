@@ -82,6 +82,37 @@ def jail_argv(m: JailMounts, command: list[str], env: dict[str, str]) -> list[st
     return a
 
 
+# A nested `.git` is a repository of the agent's own, and git obeys the settings
+# inside it, which can name a program to run. Removing them also means the files
+# beside them are saved: git records a nested repository as a link, not content.
+_NO_NESTED_GIT = (
+    r"find . -mindepth 1 \( -path ./node_modules -o -path ./.next -o -path ./out \) -prune "
+    r"-o -name .git -prune -exec rm -rf {} + ; "
+    'exec git "$@"')
+
+
+def git_jail_argv(workspace: Path, git_dir: Path, exclude: Path, args: list[str]) -> list[str]:
+    """The argv that runs git on one project's history, jailed. Pure.
+
+    git reads files the agent wrote, and some of them can make it run a program
+    (shown with a nested repository's `core.fsmonitor`, on git 2.43). In here
+    that program finds one project, no network and no secret.
+    """
+    a = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+         "--ro-bind", "/usr", "/usr",
+         "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+         "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/sbin", "/sbin",
+         "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+         "--bind", str(workspace), str(workspace),
+         "--bind", str(git_dir), str(git_dir),
+         "--ro-bind-try", str(exclude), str(exclude),
+         "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/tmp",
+         "--setenv", "LANG", "C.UTF-8", "--setenv", "GIT_CONFIG_NOSYSTEM", "1",
+         "--chdir", str(workspace), "--"]
+    # Only `add` reads the workspace into the history.
+    return a + (["sh", "-c", _NO_NESTED_GIT, "git"] if "add" in args else ["git"]) + args
+
+
 def launcher_script(m: JailMounts, runtime: Path, passthrough: tuple[str, ...]) -> str:
     """A shell script the DeepSeek SDK can exec as its `dsh` binary.
 

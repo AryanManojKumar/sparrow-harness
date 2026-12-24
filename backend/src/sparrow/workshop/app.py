@@ -28,13 +28,17 @@ from __future__ import annotations
 
 import hmac
 import json
+import mimetypes
+import os
+import sys
+from pathlib import Path
 from typing import Any, Iterator
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from sparrow.workshop import store
+from sparrow.workshop import files, store
 from sparrow.workshop.config import WorkshopConfig
 
 
@@ -44,6 +48,24 @@ class TurnBody(BaseModel):
     look: bool = True          # screenshot and polish after the change
     fresh: bool = False        # run in a new session, not the studio conversation
     look_only: bool = False    # no edit first: build, then look and polish
+
+
+class _BuiltFile(FileResponse):
+    """A file of the built site, sent from the descriptor that was checked.
+    By path it would be opened a second time, and could be a link by then."""
+
+    def __init__(self, root: Path, rel: str) -> None:
+        self._file, name = files.open_page(root, rel)
+        fd = self._file.fileno()
+        super().__init__(f"/proc/self/fd/{fd}" if sys.platform == "linux" else root / name,
+                         stat_result=os.fstat(fd),
+                         media_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._file.close()
 
 
 def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI:
@@ -89,7 +111,7 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
     def info(pid: str) -> dict:
         p = proj(pid)
         return {"exists": p.exists(), "busy": studio.busy(pid),
-                "has_preview": (p.export / "index.html").is_file()}
+                "has_preview": files.is_file(p.workspace, "out/index.html")}
 
     @app.put("/projects/{pid}/workspace", dependencies=guarded)
     async def put_workspace(pid: str, request: Request) -> dict:
@@ -114,7 +136,10 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
         text = (await request.body()).decode("utf-8", "replace")
         if len(text) > 200_000:
             raise HTTPException(400, "dossier too large")
-        store.write_dossier(p, text)
+        try:
+            store.write_dossier(p, text)
+        except store.StoreError as e:
+            raise HTTPException(400, str(e))
         return {"ok": True, "bytes": len(text)}
 
     @app.put("/projects/{pid}/assets/{name}", dependencies=guarded)
@@ -180,7 +205,7 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
     def still(pid: str) -> Response:
         from sparrow.workshop import look
         p = held(pid)
-        if not (p.export / "index.html").is_file():
+        if not files.is_file(p.workspace, "out/index.html"):
             raise HTTPException(404, "nothing is built yet")
         return Response(look.still(p.export, look.base_path(p.workspace)),
                         media_type="image/jpeg")
@@ -216,14 +241,9 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
     @app.api_route("/projects/{pid}/preview/{path:path}", methods=["GET", "HEAD"],
                    dependencies=guarded)
     def preview(pid: str, path: str = "") -> FileResponse:
-        root = held(pid).export.resolve()
-        target = (root / path).resolve()
-        if not target.is_relative_to(root):
-            raise HTTPException(403, "outside the preview root")
-        if target.is_dir():
-            target = target / "index.html"
-        if not target.is_file():
+        try:
+            return _BuiltFile(held(pid).workspace, f"out/{path}")
+        except OSError:
             raise HTTPException(404, "not built")
-        return FileResponse(target)
 
     return app

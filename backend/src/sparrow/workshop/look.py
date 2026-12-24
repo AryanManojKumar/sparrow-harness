@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import base64
 import io
+import mimetypes
 import re
 from pathlib import Path
 
 from PIL import Image
+
+from sparrow.workshop import files
 
 HOST = "http://studio.invalid"
 WIDTH = 1440
@@ -31,8 +34,10 @@ _BASE = re.compile(r"basePath:\s*[\"']([^\"']+)[\"']")
 
 
 def base_path(workspace: Path) -> str:
-    cfg = workspace / "next.config.ts"
-    m = _BASE.search(cfg.read_text()) if cfg.is_file() else None
+    try:
+        m = _BASE.search(files.read_text(workspace, "next.config.ts"))
+    except OSError:
+        m = None
     return m.group(1).rstrip("/") if m else ""
 
 
@@ -70,23 +75,20 @@ def _jpeg(png: bytes) -> str:
 
 def _server(export: Path, base: str):
     """The request handler that serves the export from disk and nothing else."""
-    root = export.resolve()
-
     def serve(route) -> None:
         url = route.request.url
         if not url.startswith(HOST + base + "/") and url != HOST + base:
             return route.abort()
         rel = url[len(HOST + base):].split("?", 1)[0].split("#", 1)[0].lstrip("/")
-        target = (root / rel).resolve()
-        if not target.is_relative_to(root):
-            return route.abort()
-        if target.is_dir():
-            target = target / "index.html"
-        if not target.is_file() and target.with_suffix(".html").is_file():
-            target = target.with_suffix(".html")
-        if not target.is_file():
-            return route.fulfill(status=404, body="not found")
-        return route.fulfill(path=str(target))
+        for tried in (rel, f"{rel.rstrip('/')}.html"):
+            try:
+                f, name = files.open_page(export.parent, f"{export.name}/{tried}")
+            except OSError:
+                continue
+            with f:
+                return route.fulfill(body=f.read(), content_type=mimetypes.guess_type(name)[0]
+                                     or "application/octet-stream")
+        return route.fulfill(status=404, body="not found")
 
     return serve
 
