@@ -46,6 +46,7 @@ PROMPT_CAP = int(os.environ.get("SPARROW_LOG_PROMPT_CAP", "4000"))
 _trace: ContextVar[str | None] = ContextVar("sparrow_trace", default=None)
 _project: ContextVar[str | None] = ContextVar("sparrow_project", default=None)
 _stage: ContextVar[str | None] = ContextVar("sparrow_stage", default=None)
+_spender: ContextVar[str | None] = ContextVar("sparrow_spender", default=None)
 
 
 def new_trace_id() -> str:
@@ -115,6 +116,16 @@ def stage(name: str) -> Iterator[None]:
         yield
     finally:
         _stage.reset(tok)
+
+
+@contextmanager
+def spending(user: str) -> Iterator[None]:
+    """Name who the model calls inside are for, when no project says so."""
+    tok = _spender.set(user)
+    try:
+        yield
+    finally:
+        _spender.reset(tok)
 
 
 @dataclass
@@ -238,6 +249,8 @@ def log_llm(
         "prompt_sha": _digest(system, user),
         "images": images,
     }
+    if (spender := _spender.get()) is not None:
+        data["spender"] = spender
     if error:
         data["error"] = error
     if LOG_PROMPTS:

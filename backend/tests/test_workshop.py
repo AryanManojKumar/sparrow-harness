@@ -248,7 +248,9 @@ def test_office_api_does_not_expose_the_gateway():
 
 
 @pytest.fixture
-def gw(monkeypatch, secret):
+def gw(monkeypatch, secret, tmp_path):
+    monkeypatch.setattr(gateway, "USAGE_LOG", tmp_path / "usage.jsonl")
+    monkeypatch.setattr(gateway, "PROJECTS", tmp_path / "projects")
     monkeypatch.setenv("SPARROW_PROVIDER", "azure")
     monkeypatch.setenv("AZURE_APIM_KEY", "real-azure-key")
     monkeypatch.setenv("AZURE_APIM_BASE_URL", "https://apim.example/openai/v1")

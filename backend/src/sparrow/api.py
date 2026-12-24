@@ -49,6 +49,7 @@ Not versioned, on purpose:
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import os
 import queue
@@ -328,6 +329,7 @@ class _Live:
         _ADVANCING.add(self.pid)
         _LIVE[self.pid] = self
         _LATEST[self.pid] = self
+        limits.mark_work(PROJECTS / self.pid, "run")
         self.thread.start()
         threading.Thread(target=self._watch, name=f"watch:{self.pid}",
                          daemon=True).start()
@@ -370,6 +372,7 @@ class _Live:
         # Only if this is still the project's live run: a released, stalled
         # run that wakes later must not evict the fresh one that replaced it.
         if _LIVE.get(self.pid) is self:
+            limits.mark_work(PROJECTS / self.pid, "idle")
             _LIVE.pop(self.pid, None)
             _ADVANCING.discard(self.pid)
 
@@ -487,7 +490,7 @@ def _check_money(user: auth.User) -> None:
     """Refuse NEW paid work past the user's daily cap or everyone's (429).
 
     Only ever called before something starts. Nothing in flight is stopped,
-    and a site already being built is let through to finish — see `_underway`.
+    and one half-built site a day is let through to finish — see `_may_finish`.
     """
     since = time.time() - limits.DAY
     # Pipeline calls are in the run logs; the studio agent's are only in the
@@ -496,6 +499,7 @@ def _check_money(user: auth.User) -> None:
         dirs = _owned_dirs(user)
         limits.check_spend(
             limits.spent_since(dirs, since)
+            + limits.spent_since([PROJECTS / "_api"], since, spender=user.sub)
             + limits.gateway_spent_since(gateway.USAGE_LOG, {d.name for d in dirs}, since))
     cap = limits.total_daily_cap()
     if cap:
@@ -504,8 +508,27 @@ def _check_money(user: auth.User) -> None:
                  + limits.gateway_spent_since(gateway.USAGE_LOG, None, since))
         reserved = sum(max(0.0, limits.RESERVE - live.spent())
                        for live in list(_LIVE.values()) if not live.done)
+        reserved += sum(max(0.0, limits.EDIT_RESERVE - e.spent())
+                        for e in list(_EDITS.values()))
         _spend_alert(spent, reserved, cap)
         limits.check_total(spent, reserved)
+
+
+# Whether each user is past a cap, for the calls too small and too frequent to
+# read every log for: suggestions arrive as fast as someone types.
+_PAST_CAP: dict[str, tuple[float, bool]] = {}
+
+
+def _past_cap(user: auth.User) -> bool:
+    at, past = _PAST_CAP.get(user.sub, (0.0, False))
+    if time.time() - at > 60:
+        try:
+            _check_money(user)
+            past = False
+        except HTTPException:
+            past = True
+        _PAST_CAP[user.sub] = (time.time(), past)
+    return past
 
 
 def _check_media(user: auth.User) -> None:
@@ -558,9 +581,9 @@ def _site_marks(pid: str) -> dict[str, float]:
     return limits.site_marks(PROJECTS / pid)
 
 
-def _mark_site(pid: str, what: str) -> None:
+def _mark_site(pid: str, what: str, again: bool = False) -> None:
     marks = _site_marks(pid)
-    if what in marks:
+    if what in marks and not again:
         return
     try:
         (PROJECTS / pid / limits.MARKS_FILE).write_text(
@@ -580,6 +603,25 @@ def _underway(pid: str) -> bool:
     unless it has already cost far more than a site should (`limits.COSTLY`)."""
     return (limits.first_version_underway(PROJECTS / pid)
             and _real_spend(pid)["total"] < limits.COSTLY)
+
+
+def _may_finish(user: auth.User, pid: str) -> bool:
+    """Whether a refused start goes ahead anyway: the site is half built, and it
+    is the one site its owner may finish past the caps today.
+
+    It was every half-built site. Starting ten, stopping them and finishing them
+    later spent up to `COSTLY` on each, with both caps already reached.
+    """
+    if not _underway(pid):
+        return False
+    since = time.time() - limits.DAY
+    passed = {d.name for d in _owned_dirs(user)
+              if limits.site_marks(d).get(limits.OVER_LIMIT, 0) >= since}
+    if passed - {pid}:
+        return False
+    if pid not in passed:
+        _mark_site(pid, limits.OVER_LIMIT, again=True)
+    return True
 
 
 def _find_run(pid: str, rid: str) -> _Live | None:
@@ -865,7 +907,7 @@ def redoc() -> Any:
 
 
 @v1.post("/suggestions", tags=["elicitation"], summary="Autocomplete a half-typed prompt")
-def suggest(body: SuggestRequest) -> dict[str, Any]:
+def suggest(body: SuggestRequest, user: auth.User = Depends(_guard)) -> dict[str, Any]:
     """Autocomplete for the prompt box.
 
     Completions aim at what is still UNKNOWN about the business, not at a website
@@ -879,7 +921,10 @@ def suggest(body: SuggestRequest) -> dict[str, Any]:
     """
     from sparrow.agents.interviewer import Interviewer
 
-    return Interviewer().suggest(body.q, body.limit)
+    if _past_cap(user):
+        return {"gap": None, "hint": "", "suggestions": []}
+    with telemetry.spending(user.sub):
+        return Interviewer().suggest(body.q, body.limit)
 
 
 @v1.post("/briefs", tags=["elicitation"],
@@ -900,7 +945,8 @@ def interview(body: InterviewRequest, user: auth.User = Depends(_guard)) -> dict
     _check_media(user)
     from sparrow.agents.interviewer import BriefDraft
 
-    brief, constraints, assumed, confidence = BriefDraft().interview(body.prompt)
+    with telemetry.spending(user.sub):
+        brief, constraints, assumed, confidence = BriefDraft().interview(body.prompt)
     return {
         "brief": brief.model_dump(mode="json"),
         "constraints": [c.text for c in constraints],
@@ -1241,15 +1287,21 @@ def start_run(pid: str, response: Response,
         response.status_code = 200
     else:
         with _MONEY:
-            if not _underway(pid):
-                _check_money(user)
-                _check_media(user)
             busy = [l for l in _LIVE.values() if not l.done and l.user == user.sub]
             if len(busy) >= limits.max_parallel_runs():
                 raise limits.too_many(
                     limits.Budget("parallel", limits.max_parallel_runs(), 60), 30,
                     f"one run at a time — {busy[0].pid!r} is still running. Wait for "
                     "its gate, or stop it, before starting another")
+            try:
+                _check_money(user)
+                _check_media(user)
+            except HTTPException as e:
+                if not _may_finish(user, pid):
+                    if _underway(pid):
+                        e.detail += (" One unfinished site a day may be completed past the "
+                                     "limit, and today that was another one.")
+                    raise
             _mark_site(pid, "started_at")
             live = _Live(pid, run, user=user.sub).start()
     view = _run_view(live)
@@ -1857,6 +1909,125 @@ def _relay(e: WorkshopError) -> HTTPException:
     return HTTPException(e.status if e.status < 500 else 502, e.detail)
 
 
+class _Edit:
+    """One studio edit in progress, from the check that let it start to its end.
+
+    The turn runs on in the workshop when its listener goes away, spending all
+    the while, so its events are read here on a thread of their own: only the
+    turn ending ends the edit. That is what "one at a time" is counted on.
+    """
+
+    WATCH_SECONDS = 10.0
+
+    def __init__(self, pid: str, user: str) -> None:
+        self.pid = pid
+        self.user = user
+        self.spent_at_start = _real_spend(pid)["total"]
+        self.over = False
+        self.ended = threading.Event()
+
+    def spent(self) -> float:
+        return max(0.0, _real_spend(self.pid)["total"] - self.spent_at_start)
+
+    def end(self) -> None:
+        self.ended.set()
+        if _EDITS.get(self.pid) is self:
+            _EDITS.pop(self.pid, None)
+
+    def stream(self, run: Run, message: str, on_done=None) -> StreamingResponse:
+        """Start the turn; answer with its events. A refusal is an HTTP error."""
+        try:
+            ws = _workshop()
+            _handover(self.pid, run, ws)
+            limits.mark_work(PROJECTS / self.pid, "edit")
+            events = ws.turn(self.pid, message, gateway.TOKENS.issue(self.pid))
+            first = next(events)
+        except WorkshopError as e:
+            self.end()
+            raise _relay(e)
+        except BaseException:
+            self.end()
+            raise
+        q: queue.Queue = queue.Queue()
+        threading.Thread(target=self._pump, args=(first, events, q, on_done),
+                         name=f"edit:{self.pid}", daemon=True).start()
+        threading.Thread(target=self._watch, args=(ws,),
+                         name=f"edit-watch:{self.pid}", daemon=True).start()
+
+        def sse():
+            while True:
+                try:
+                    ev = q.get(timeout=15)
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+                    continue
+                if ev is None:
+                    return
+                yield f"data: {json.dumps(ev)}\n\n"
+
+        return StreamingResponse(sse(), media_type="text/event-stream")
+
+    def _pump(self, first: dict, events, q: queue.Queue, on_done) -> None:
+        try:
+            for ev in itertools.chain([first], events):
+                if self.over and ev.get("kind") == "error":
+                    ev = {**ev, "text": "This edit was stopped because it cost far more than an "
+                                        "edit should. Nothing from it was kept, and your site is "
+                                        "as it was. Try asking for a smaller change."}
+                _studio_failed(self.pid, ev)
+                if ev.get("kind") == "done":
+                    gateway.site_changed(self.pid)
+                    if on_done is not None and not ev.get("reverted"):
+                        on_done()
+                q.put(ev)
+        except Exception as e:  # noqa: BLE001 — whatever broke, the listener hears and the edit ends
+            ev = {"kind": "error", "text": str(e) or type(e).__name__}
+            _studio_failed(self.pid, ev)
+            q.put(ev)
+        finally:
+            self.end()
+            q.put(None)
+
+    def _watch(self, ws: Workshop) -> None:
+        """Stop an edit that has cost more than any real one: the agent is stuck,
+        or something it read is steering it. The workshop puts the site back."""
+        cap = limits.edit_max()
+        while cap and not self.ended.wait(self.WATCH_SECONDS):
+            if self.spent() < cap:
+                continue
+            if not self.over:
+                self.over = True
+                from sparrow import alerts
+                alerts.notify(f"edit:{self.pid}:{time.time():.0f}",
+                              f"An edit passed ${cap:.0f} and was stopped",
+                              f"{self.pid} had cost ${self.spent():.2f} in one edit.")
+            try:
+                ws.cancel(self.pid)
+            except (WorkshopError, OSError, httpx.HTTPError):
+                pass            # tried again next time; past the grace the gateway refuses
+
+
+_EDITS: dict[str, _Edit] = {}
+
+
+def _begin_edit(pid: str, user: auth.User) -> _Edit:
+    """Let an edit start, or refuse it. One at a time per user, so an edit that
+    crosses the cap is the only one that does: with several started together,
+    each passed the check on the money the others were about to spend."""
+    with _MONEY:
+        if pid in _EDITS:
+            raise HTTPException(409, "an edit is already running on this site")
+        busy = [e for e in _EDITS.values() if e.user == user.sub]
+        if len(busy) >= limits.max_parallel_runs():
+            raise limits.too_many(
+                limits.Budget("parallel", limits.max_parallel_runs(), 60), 30,
+                "You already have an edit running on another site. Wait for it to finish, "
+                "or stop it, before starting this one")
+        _check_money(user)
+        edit = _EDITS[pid] = _Edit(pid, user.sub)
+        return edit
+
+
 @v1.post("/projects/{pid}/studio/turns", tags=["studio"],
          summary="Ask the studio agent to change the finished site (SSE stream)")
 def studio_turn(pid: str, body: StudioTurn,
@@ -1869,35 +2040,11 @@ def studio_turn(pid: str, body: StudioTurn,
     reply, the files changed, the checkpoint) or `error`.
 
     A turn is paid agent work, so it is refused past a daily cap — before it
-    starts, never part-way.
+    starts, not part-way — and a user has one at a time (`_Edit`).
     """
     _check_money(user)
     run = _studio_ready(pid)
-    ws = _workshop()
-    try:
-        _handover(pid, run, ws)
-    except WorkshopError as e:
-        raise _relay(e)
-    token = gateway.TOKENS.issue(pid)
-    try:
-        events = ws.turn(pid, body.message, token)
-        first = next(events)
-    except WorkshopError as e:
-        raise _relay(e)
-
-    def sse():
-        yield f"data: {json.dumps(first)}\n\n"
-        try:
-            for ev in events:
-                _studio_failed(pid, ev)
-                if ev.get("kind") == "done":
-                    gateway.site_changed(pid)
-                yield f"data: {json.dumps(ev)}\n\n"
-        except (WorkshopError, OSError) as e:
-            _studio_failed(pid, {"kind": "error", "text": str(e)})
-            yield f"data: {json.dumps({'kind': 'error', 'text': str(e)})}\n\n"
-
-    return StreamingResponse(sse(), media_type="text/event-stream")
+    return _begin_edit(pid, user).stream(run, body.message)
 
 
 class ClientError(BaseModel):
@@ -1969,29 +2116,9 @@ def answer_followups(pid: str, body: FollowupAnswer,
             yield f"data: {json.dumps({'kind': 'done', 'reply': 'Nothing to change — the first version already does what you chose.', 'changed': []})}\n\n"
         return StreamingResponse(nothing(), media_type="text/event-stream")
 
-    ws = _workshop()
-    try:
-        _handover(pid, run, ws)
-        events = ws.turn(pid, message, gateway.TOKENS.issue(pid))
-        first = next(events)
-    except WorkshopError as e:
-        raise _relay(e)
-
-    def sse():
-        yield f"data: {json.dumps(first)}\n\n"
-        ok = False
-        try:
-            for ev in events:
-                ok = ok or (ev.get("kind") == "done" and not ev.get("reverted"))
-                yield f"data: {json.dumps(ev)}\n\n"
-        except (WorkshopError, OSError) as e:
-            yield f"data: {json.dumps({'kind': 'error', 'text': str(e)})}\n\n"
-        if ok:
-            gateway.site_changed(pid)
-            # Only now: a failed turn leaves the questions open to answer again.
-            agent_build.mark_followups(run, done)
-
-    return StreamingResponse(sse(), media_type="text/event-stream")
+    # Only when it is done: a failed turn leaves the questions open to answer again.
+    return _begin_edit(pid, user).stream(
+        run, message, on_done=lambda: agent_build.mark_followups(run, done))
 
 
 def _possible_claims(pid: str) -> str:
@@ -2007,12 +2134,13 @@ def _possible_claims(pid: str) -> str:
 
 @v1.get("/projects/{pid}/studio/suggestions", tags=["studio"],
         summary="Suggested next changes for this site, as chips")
-def studio_suggestions(pid: str) -> dict:
+def studio_suggestions(pid: str, user: auth.User = Depends(_guard)) -> dict:
     """Six requests the owner can tap, written for this site.
 
     Regenerated only when the site has changed since they were written —
     keyed on the latest studio checkpoint — so opening the studio twice does
-    not cost two model calls.
+    not cost two model calls. Past a spending cap the last ones are served, or
+    none: nothing they suggest could be started anyway.
     """
     run = _studio_ready(pid)
     ws = _workshop()
@@ -2029,8 +2157,10 @@ def studio_suggestions(pid: str) -> dict:
     if cache.is_file():
         cached = json.loads(cache.read_text())
         # Written before "complete" existed: regenerate rather than serve less.
-        if cached.get("after") == after and "complete" in cached:
+        if "complete" in cached and (cached.get("after") == after or _past_cap(user)):
             return cached
+    if _past_cap(user):
+        return {"after": after, "suggestions": [], "broken_links": len(broken), "complete": None}
     bb = Blackboard.model_validate_json(run.blackboard_path.read_text())
     content = steps.load_content(run)
     drafted = sum(1 for e in content.values() for v in (e.get("provenance") or {}).values()

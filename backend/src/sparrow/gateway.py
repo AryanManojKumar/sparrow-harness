@@ -34,6 +34,7 @@ cannot be expected to know that.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -50,7 +51,7 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
-from sparrow import media, telemetry
+from sparrow import limits, media, telemetry
 from sparrow.providers import (CACHE_READ_RATE, MODELS, PRICES, Tier,
                                azure_headers)
 
@@ -181,6 +182,12 @@ def normalize(body: dict, model: str) -> dict:
         if isinstance(body.get("max_completion_tokens"), int):
             body["max_completion_tokens"] = max(16, body["max_completion_tokens"])
         body.pop("temperature", None)
+    if body.get("stream"):
+        # Always, whatever the caller asked for: without it a stream says
+        # nothing of what it used, and the call was never counted.
+        given = body.get("stream_options")
+        body["stream_options"] = {**(given if isinstance(given, dict) else {}),
+                                  "include_usage": True}
     return body
 
 
@@ -198,7 +205,7 @@ def _provider() -> str:
     return (os.environ.get("SPARROW_PROVIDER") or "openai").lower()
 
 
-def record_usage(pid: str, model: str, usage: dict) -> dict:
+def record_usage(pid: str, model: str, usage: dict, estimated: bool = False) -> dict:
     prompt = int(usage.get("prompt_tokens") or 0)
     cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
     output = int(usage.get("completion_tokens") or 0)
@@ -212,6 +219,8 @@ def record_usage(pid: str, model: str, usage: dict) -> dict:
         cost = 0.0
     row = {"ts": time.time(), "pid": pid, "model": model, "input": prompt,
            "cached": cached, "output": output, "cost": round(cost, 6)}
+    if estimated:
+        row["estimated"] = True
     with _usage_lock:
         USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
         with USAGE_LOG.open("a") as f:
@@ -250,6 +259,71 @@ def usage_in_stream(tail: bytes) -> dict | None:
         if u:
             found = u
     return found
+
+
+# Rough, and only for a call that ended before it said what it used: the caller
+# hung up, or the connection broke. It was billed all the same, and a call left
+# out of the log is one the daily caps never see.
+PICTURE_TOKENS = 1500
+
+
+def estimate_usage(payload: dict, events: int) -> dict:
+    """Four characters a token for the text, a flat figure for each picture
+    (its base64 is not text), and one token for each streamed event."""
+    chars = pictures = 0
+
+    def walk(v) -> None:
+        nonlocal chars, pictures
+        if isinstance(v, str):
+            chars += len(v)
+        elif isinstance(v, dict):
+            if v.get("type") in _IMAGE_PARTS:
+                pictures += 1
+            else:
+                for x in v.values():
+                    walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+
+    walk(payload.get("messages"))
+    walk(payload.get("tools"))
+    return {"prompt_tokens": chars // 4 + pictures * PICTURE_TOKENS, "completion_tokens": events}
+
+
+# ── the ceiling on an edit ─────────────────────────────────────────────────
+# The office checks the daily caps before an edit starts, and then the agent
+# holds a token for hours. A build has no ceiling (a site being built always
+# finishes); everything else does. Calls still in the air are counted at a
+# typical price, or a hundred sent at once would all pass on the same figure.
+
+CALL_GUESS = 0.5
+_CALL_LIFE = 900
+_in_air: dict[str, dict[object, float]] = {}
+
+
+def _admit(pid: str) -> object:
+    """Let one model call through, or 403. Returns the key to `_land` it with."""
+    cap = limits.edit_max()
+    since = limits.capped_since(PROJECTS / pid) if cap else None
+    now, key = time.time(), object()
+    with _usage_lock:
+        # Dropped by age as well: a caller gone before its answer began never lands.
+        air = _in_air[pid] = {k: t for k, t in _in_air.get(pid, {}).items()
+                              if now - t < _CALL_LIFE}
+        if since is not None:
+            spent = usage_since(pid, since)["cost"] + len(air) * CALL_GUESS
+            if spent >= cap + limits.EDIT_GRACE:
+                _log(f"{pid}: edit ceiling reached (${spent:.2f}); call refused")
+                # Not 429: a client waits and tries that again.
+                raise HTTPException(403, "this edit has reached its spending limit")
+        air[key] = now
+    return key
+
+
+def _land(pid: str, key: object) -> None:
+    with _usage_lock:
+        _in_air.get(pid, {}).pop(key, None)
 
 
 # ── backup route: text-only calls ──────────────────────────────────────────
@@ -341,8 +415,6 @@ async def _open(up: Upstream, payload: dict):
 async def open_with_failover(primary: Upstream, backup: Upstream | None, payload: dict):
     """(upstream, response, first chunk, rest) from whichever route answers, or
     a Response carrying the last error when none does."""
-    import asyncio
-
     ups = {"azure": primary, "backup": backup}
     routes = plan_routes(payload, backup is not None)
     last: Response | None = None
@@ -408,15 +480,20 @@ async def chat_completions(request: Request) -> Response:
         raise HTTPException(400, f"only the {STUDIO_MODEL!r} model is served here")
     primary = upstream()
     payload = normalize(body, primary.model)
-    if payload.get("stream"):
-        payload.setdefault("stream_options", {"include_usage": True})
-    opened = await open_with_failover(primary, backup_upstream(primary.model), payload)
+    call = await asyncio.to_thread(_admit, pid)
+    try:
+        opened = await open_with_failover(primary, backup_upstream(primary.model), payload)
+    except BaseException:
+        _land(pid, call)
+        raise
     if isinstance(opened, Response):
+        _land(pid, call)
         return opened
     up, r, first, rest = opened
 
     async def relay():
         tail = b""
+        events = 0
 
         async def chunks():
             if first:
@@ -429,17 +506,23 @@ async def chat_completions(request: Request) -> Response:
                 # The tail is enough for a stream (usage is its last event); a
                 # plain response is one JSON body and must be read whole.
                 tail = (tail + chunk)[-32768:] if payload.get("stream") else tail + chunk
+                events += chunk.count(b"data: ")
                 yield chunk
         finally:
-            await r.aclose()
+            # Counted before anything is awaited: when the caller has hung up
+            # this task is being cancelled, and an await here may not return.
+            _land(pid, call)
             try:
-                usage = (usage_in_stream(tail) if payload.get("stream")
-                         else json.loads(tail).get("usage"))
-                if usage:
-                    record_usage(pid, up.model if up is primary else f"backup:{up.model}",
-                                 usage)
-            except (ValueError, AttributeError, OSError):
+                try:
+                    usage = (usage_in_stream(tail) if payload.get("stream")
+                             else json.loads(tail).get("usage"))
+                except (ValueError, AttributeError):
+                    usage = None
+                record_usage(pid, up.model if up is primary else f"backup:{up.model}",
+                             usage or estimate_usage(payload, events), estimated=not usage)
+            except (ValueError, AttributeError, TypeError, OSError):
                 pass        # accounting never fails a request
+            await r.aclose()
 
     return StreamingResponse(relay(), status_code=r.status_code,
                              media_type=r.headers.get("content-type"))

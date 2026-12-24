@@ -77,12 +77,13 @@ Copy `backend/.env.example` to `backend/.env`. Never commit it (it is gitignored
 | `SPARROW_BUILDER` | no | `agent` (default) or `sections`. `sections` builds in the office, next to the keys, so it only works with `SPARROW_AUTH=off`: with sign-in on the office refuses to start |
 | `SPARROW_DAILY_SPEND_USD` | no | LLM dollars per user per rolling 24 h, default 15, `0` = off. Checked before work starts, never during |
 | `SPARROW_TOTAL_DAILY_SPEND_USD` | no | the same for all users together, default 50 |
+| `SPARROW_EDIT_MAX_USD` | no | what one studio edit may cost before it is stopped and undone, default 15, `0` = off. For a stuck agent: real edits cost under $9. Builds have no such limit |
 | `SPARROW_UNCAPPED_USERS` | no | Auth0 user ids (comma-separated) without the per-user limits; the totals still apply |
 | `SPARROW_PREVIEW_URL` | on a server | where built sites are shown, each on `p-<key>.<this domain>` (§6.1). Default `http://localhost:3000` |
 | `SPARROW_SHOWCASE` | for the landing page | sites anyone may open without signing in: `umbra-flats=<project id>,kettle-kiln=<project id>`. Unset: "Open the site" leads back to the landing page |
 | `SPARROW_DAILY_IMAGES`, `SPARROW_DAILY_VIDEOS` | no | generated per user per rolling 24 h, default 40 and 4, `0` = off |
 | `SPARROW_TOTAL_DAILY_IMAGES`, `SPARROW_TOTAL_DAILY_VIDEOS` | no | the same for all users together, default 150 and 15 |
-| `SPARROW_MAX_PARALLEL_RUNS` | no | runs one user may have in flight, default 1 |
+| `SPARROW_MAX_PARALLEL_RUNS` | no | runs one user may have in flight, default 1; the same number of studio edits |
 
 The office reads `.env` **once at start**. `--reload` watches code, not `.env` — restart
 the office after changing it.
@@ -480,7 +481,8 @@ sudo ufw allow 22 && sudo ufw allow 80 && sudo ufw allow 443 && sudo ufw enable
 Limits in the code (`backend/API.md` → *Limits*): per-IP and per-user request budgets, one
 run in flight per user (`SPARROW_MAX_PARALLEL_RUNS`), and daily LLM spending caps per user
 (`SPARROW_DAILY_SPEND_USD`, $15) and for everyone together (`SPARROW_TOTAL_DAILY_SPEND_USD`,
-$50), in `backend/.env`. They refuse new work and never stop a site being built. The provider
+$50), in `backend/.env`. They refuse new work and never stop a site being built.
+Past a cap, a user may still finish one half-built site a day. The provider
 caps above still matter: images and videos have no per-call price, so they are limited by
 count (`SPARROW_DAILY_IMAGES` and friends), not in dollars. Grant `build:sites` only to people you trust with that.
 

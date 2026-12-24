@@ -10,7 +10,9 @@ Model ids verified against the live account, 2026-08-22.
 
 from __future__ import annotations
 
+import contextvars
 import os
+import time
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
@@ -44,10 +46,18 @@ HEDGE_AFTER = float(os.environ.get("SPARROW_HEDGE_AFTER", "75"))
 HEDGE_AFTER_BY_AGENT = {"design_director": 120.0, "builder": 120.0, "inspector": 120.0}
 
 
-def hedged(call, after: float):
+def _count_late(futures, late) -> None:
+    """Give the losing copies' answers to `late` when they arrive: nobody reads
+    them, but they were billed."""
+    for f in futures:
+        if late is not None:
+            f.add_done_callback(lambda f: f.exception() is None and late(f.result()))
+
+
+def hedged(call, after: float, late=None):
     """Run `call()`; if it has not returned after `after` seconds, run it again
     beside the first and return whichever finishes first. An error from one
-    copy is only raised if the other fails too."""
+    copy is only raised if the other fails too. `late` gets the other's answer."""
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
     pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hedge")
@@ -63,6 +73,7 @@ def hedged(call, after: float):
             done, pending = wait(pending, return_when=FIRST_COMPLETED)
             for f in done:
                 if f.exception() is None:
+                    _count_late({first, second} - {f}, late)
                     return f.result()
                 error = f.exception()
         raise error  # type: ignore[misc]
@@ -122,11 +133,12 @@ def switchable(e: BaseException) -> bool:
     return isinstance(e, (TimeoutError, ConnectionError))
 
 
-def with_backup(primary, backup, after: float):
+def with_backup(primary, backup, after: float, late=None):
     """Run `primary`; switch to `backup` when it fails in a way another route
     might not, or has not answered after `after` seconds. Returns (result,
     route). The primary is never cancelled — it was already sent — and the
-    first answer wins. After the primary fails or stalls, the backup is tried
+    first answer wins; `late` gets the primary's if it comes second (the
+    backup is not billed in dollars). After the primary fails or stalls, the backup is tried
     FIRST for BACKUP_HOLD seconds; after the backup fails it rests BACKUP_REST."""
     import logging
     import time as _time
@@ -143,7 +155,7 @@ def with_backup(primary, backup, after: float):
             return backup(), "backup"
         except Exception as e:
             rest_backup(e)
-            return hedged(primary, after), "primary"
+            return hedged(primary, after, late), "primary"
 
     pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="backup")
     try:
@@ -164,6 +176,7 @@ def with_backup(primary, backup, after: float):
             fin, pending = wait(pending, return_when=FIRST_COMPLETED)
             for f in fin:
                 if f.exception() is None:
+                    _count_late({first} - {f}, late)
                     return f.result(), futures[f]
                 if futures[f] == "backup":
                     rest_backup(f.exception())
@@ -447,24 +460,38 @@ class OpenAIProvider:
                 ],
             )
 
+        def completion(r, model: str) -> Completion:
+            u = r.usage
+            cached = 0
+            if u and getattr(u, "prompt_tokens_details", None):
+                cached = getattr(u.prompt_tokens_details, "cached_tokens", 0) or 0
+            return Completion(
+                r.choices[0].message.content or "",
+                model,
+                (u.prompt_tokens - cached) if u else 0,
+                u.completion_tokens if u else 0,
+                cached_tokens=cached,
+            )
+
+        # The project and the user the call is for, kept for a copy that
+        # answers after this function has returned.
+        context, t0 = contextvars.copy_context(), time.perf_counter()
+
+        def late(r) -> None:
+            from sparrow import telemetry
+            c = completion(r, model)
+            context.run(lambda: telemetry.log_llm(
+                agent=f"{getattr(self, '_agent_name', '?')} (unused copy)", provider=self.name,
+                tier=str(tier), model=c.model, system=system, user=user, text="",
+                input_tokens=c.input_tokens, cached_tokens=c.cached_tokens,
+                output_tokens=c.output_tokens, cost=c.cost(self.name, tier),
+                duration_ms=int((time.perf_counter() - t0) * 1000), images=len(images or [])))
+
         backup = backup_client() if (self.has_backup and not images) else None
         if backup is None:
-            r = hedged(lambda: create(self.client), after)
-        else:
-            r, route = with_backup(lambda: create(self.client), lambda: create(backup), after)
-            if route == "backup":
-                model = f"backup:{model}"
-        u = r.usage
-        cached = 0
-        if u and getattr(u, "prompt_tokens_details", None):
-            cached = getattr(u.prompt_tokens_details, "cached_tokens", 0) or 0
-        return Completion(
-            r.choices[0].message.content or "",
-            model,
-            (u.prompt_tokens - cached) if u else 0,
-            u.completion_tokens if u else 0,
-            cached_tokens=cached,
-        )
+            return completion(hedged(lambda: create(self.client), after, late), model)
+        r, route = with_backup(lambda: create(self.client), lambda: create(backup), after, late)
+        return completion(r, f"backup:{model}" if route == "backup" else model)
 
 
 def azure_base() -> str:

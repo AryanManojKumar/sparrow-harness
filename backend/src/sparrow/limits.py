@@ -17,7 +17,14 @@ layers, cheapest first:
 **A site that has started building always finishes.** The caps are checked
 before something new starts and never stop work in progress: half a website is
 worth nothing to its owner and has already been paid for. What a build in
-flight may still cost is set aside instead (`RESERVE`).
+flight may still cost is set aside instead (`RESERVE`). A build that was paused
+or stopped may be carried on past the caps too, but only one a day per user
+(`OVER_LIMIT`): otherwise starting ten sites and finishing them later was a way
+to spend without limit.
+
+An edit is one at a time per user and also finishes once started. Its own
+ceiling (`edit_max`) is far above any real edit, and is there for an agent that
+is stuck or has been tricked.
 
 Counters live in this process's memory: right for the single-server demo
 (one uvicorn worker), and the first thing that moves to Redis when there is
@@ -171,9 +178,51 @@ RESERVE = 10.0
 COSTLY = 30.0
 
 
+# What one edit is assumed to cost until it has: about the median, measured.
+EDIT_RESERVE = 4.0
+# How far past `edit_max` the gateway still answers, so the office can stop the
+# edit cleanly (`api._Edit`) before the agent's calls start failing.
+EDIT_GRACE = 3.0
+
+
+def edit_max() -> float:
+    """Dollars one edit may cost before it is stopped and undone. The dearest
+    measured was under $9. 0 turns it off."""
+    try:
+        return max(0.0, float(os.environ.get("SPARROW_EDIT_MAX_USD") or 15))
+    except ValueError:
+        return 15.0
+
+
 # Written by the office when a site's build is let start, and when its first
 # version is ready. The gateway reads it too.
 MARKS_FILE = "first-version.json"
+# In the same file: when this site was carried on past a cap.
+OVER_LIMIT = "over_limit_at"
+
+# What the project's agent is working on now, written by the office and read by
+# the gateway, which is another process: `run` (a build, no ceiling), `edit`, or
+# `idle` after a run. Tokens outlive the work they were issued for, so the last
+# two are held to the edit ceiling, counted from when they were written.
+WORK_FILE = "agent-work.json"
+
+
+def mark_work(project_dir: Path, kind: str) -> None:
+    try:
+        (project_dir / WORK_FILE).write_text(
+            json.dumps({"kind": kind, "started_at": time.time()}), encoding="utf-8")
+    except OSError:
+        pass    # the office's own watch on the edit still holds
+
+
+def capped_since(project_dir: Path) -> float | None:
+    """From when the agent's spend counts towards the edit ceiling; None while
+    a build is running, or for a project with no record."""
+    try:
+        work = json.loads((project_dir / WORK_FILE).read_text(encoding="utf-8"))
+        return None if work["kind"] == "run" else float(work["started_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def site_marks(project_dir: Path) -> dict[str, float]:
@@ -199,9 +248,11 @@ def max_parallel_runs() -> int:
 DAY = 24 * 3600
 
 
-def spent_since(project_dirs: list[Path], since: float) -> float:
+def spent_since(project_dirs: list[Path], since: float, spender: str | None = None) -> float:
     """What these projects' model calls cost since `since` (a Unix time), from
     their logs. Read from disk, not memory, so the cap survives a restart.
+    With `spender`, only the calls made for that user (`telemetry.spending`):
+    briefs and suggestions belong to no project and share one log.
 
     Image and video generation are not metered in dollars (OVERVIEW.md), so
     they do not count: this is the LLM spend, the part that scales with use.
@@ -227,7 +278,8 @@ def spent_since(project_dirs: list[Path], since: float) -> float:
             # the gateway's usage log (`gateway_spent_since`), including the
             # studio turns no run log ever sees — so the agent is counted there,
             # once, and its summaries here are skipped.
-            if isinstance(ev.get("data"), dict) and "usage" in ev["data"]:
+            data = ev["data"] if isinstance(ev.get("data"), dict) else {}
+            if "usage" in data or (spender is not None and data.get("spender") != spender):
                 continue
             cost = ev.get("cost")
             if isinstance(cost, (int, float)) and cost > 0 and float(ev.get("ts", 0)) >= since:
