@@ -1,0 +1,14 @@
+{
+  "name": "sparrow-front",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test \"test/*.test.js\"",
+    "pages": "node collect.mjs",
+    "deploy": "node collect.mjs --check && wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.100.0"
+  }
+}

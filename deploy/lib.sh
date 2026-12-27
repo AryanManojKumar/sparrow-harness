@@ -52,16 +52,31 @@ install_packages() {
 create_user() {
   id "$APP_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash "$APP_USER"
   chown -R "$APP_USER:$APP_USER" "$HOME_DIR"
+  # Nobody else on the machine may look inside: projects, logs, settings.
+  chmod 750 "$HOME_DIR" "/home/$APP_USER"
   [ -x "/home/$APP_USER/.local/bin/uv" ] || {
     say "uv (Python and its libraries)"
     as_app 'curl -LsSf https://astral.sh/uv/install.sh | sh'
   }
 }
 
+# Ubuntu 24.04 stops ordinary users creating sandboxes, which is what a jail is,
+# and what Chromium's own protection is made of. Both servers need them.
+allow_sandboxes() {
+  if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+    echo 'kernel.apparmor_restrict_unprivileged_userns=0' > /etc/sysctl.d/99-sparrow-jails.conf
+    sysctl -q -p /etc/sysctl.d/99-sparrow-jails.conf
+  fi
+}
+
 # $1 = extra arguments for `uv sync`. Exact versions, from uv.lock.
+install_libraries() {
+  say "Python libraries"
+  as_app "cd backend && ~/.local/bin/uv sync --frozen $1"
+}
 install_python() {
-  say "Python libraries and Chromium"
-  as_app "cd backend && ~/.local/bin/uv sync --frozen $1 && .venv/bin/playwright install chromium"
+  install_libraries "$1"
+  as_app "cd backend && .venv/bin/playwright install chromium"
   "$HOME_DIR/backend/.venv/bin/playwright" install-deps chromium
 }
 
@@ -96,10 +111,40 @@ set_value() {   # $1 = file, $2 = name, $3 = value — no value ever printed
   cat "$tmp" > "$1"; rm -f "$tmp"
 }
 
+# The firewall runs as root at every start of the workshop, so it must not be a
+# file the workshop's user could have changed.
+install_firewall() {
+  install -d -m 755 /usr/local/lib/sparrow
+  install -m 755 "$HOME_DIR/deploy/workshop-firewall.sh" /usr/local/lib/sparrow/
+}
+
 install_units() {
   local unit
   for unit in "$@"; do cp "$HOME_DIR/deploy/systemd/$unit" /etc/systemd/system/; done
   if has_systemd; then systemctl daemon-reload; fi
+}
+
+# The office's two settings files, with their internal secrets already made.
+make_settings() {
+  ENV_FILE="$HOME_DIR/backend/.env"
+  WEB_ENV="$HOME_DIR/frontend/.env.local"
+  if [ ! -f "$ENV_FILE" ]; then
+    from_template "$HOME_DIR/backend/.env.example" "$ENV_FILE"
+    set_value "$ENV_FILE" GATEWAY_SECRET "$(openssl rand -hex 32)"
+    set_value "$ENV_FILE" WORKSHOP_TOKEN "$(openssl rand -hex 32)"
+    echo "created backend/.env (its two internal secrets are already generated)"
+  fi
+  if [ ! -f "$WEB_ENV" ]; then
+    from_template "$HOME_DIR/frontend/.env.example" "$WEB_ENV"
+    set_value "$WEB_ENV" AUTH0_SECRET "$(openssl rand -hex 32)"
+    echo "created frontend/.env.local (its cookie secret is already generated)"
+  fi
+  secure "$ENV_FILE"; secure "$WEB_ENV"
+}
+
+build_website() {
+  say "The website"
+  as_app "cd frontend && npx -y $PNPM install --frozen-lockfile && npx -y $PNPM build"
 }
 
 # Start only what can work: a service missing a key would crash in a loop.

@@ -1,0 +1,26 @@
+# The one door from the internet to this machine: rooms reach the gateway here,
+# which checks a signed token on every request. Two addresses exist, all else is
+# 404. setup-rooms.sh puts the machine's real name in place of the word below.
+{
+	admin off
+	auto_https disable_redirects
+}
+
+ROOMS_DOOR {
+	# The certificate is proved on 443, so port 80 stays shut.
+	tls {
+		issuer acme {
+			disable_http_challenge
+		}
+	}
+	@agent path /llm/v1/chat/completions /mcp
+	handle @agent {
+		request_body {
+			max_size 64MB
+		}
+		reverse_proxy 127.0.0.1:8001
+	}
+	handle {
+		respond 404
+	}
+}

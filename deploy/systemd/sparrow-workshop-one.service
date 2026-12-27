@@ -1,0 +1,26 @@
+# ONE server for both halves (deploy/setup-one.sh). The workshop as a user of its
+# own, who may write its data and nothing else: not the code it runs, not this
+# file, not the firewall.
+[Unit]
+Description=Sparrow workshop (jailed agent and builds), beside the office
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sparrow-workshop
+Group=sparrow-workshop
+WorkingDirectory=/srv/sparrow-workshop/backend
+EnvironmentFile=/etc/sparrow/firewall.env
+Environment=WORKSHOP_REQUIRE_ISOLATION=1
+Environment=PLAYWRIGHT_BROWSERS_PATH=/srv/sparrow-workshop/browsers
+Environment=PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1
+# "+" = as root: the firewall exists before the workshop does, on every start.
+ExecStartPre=+/usr/local/lib/sparrow/workshop-firewall.sh
+ExecStart=/srv/sparrow-workshop/backend/.venv/bin/uvicorn --factory sparrow.workshop.app:create_app --host ${WORKSHOP_LISTEN} --port 8100
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

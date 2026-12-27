@@ -70,13 +70,18 @@ Copy `backend/.env.example` to `backend/.env`. Never commit it (it is gitignored
 | `AZURE_APIM_KEY`, `AZURE_APIM_BASE_URL` | if provider is azure | |
 | `ANTHROPIC_API_KEY` | if provider is anthropic | |
 | `KIE_API_KEY` | for generated images | plus `KIE_IMAGE_MODEL`, `KIE_EDIT_MODEL` |
-| `ELEVENLABS_API_KEY` | for generated video | optional |
+| `ELEVENLABS_API_KEY` | for generated video | optional; on a server leave it empty and use the vault |
+| `SPARROW_VAULT_URL`, `SPARROW_VAULT_SECRET` | instead of the key above | the Cloudflare Worker that holds it (`cloudflare/README.md`) |
+| `SPARROW_MAX_BUILDS` | no | sites built or edited at the same time, for all users; the rest wait. Default: no limit; `setup-one.sh` sets 1 |
+| `SPARROW_SLEEP`, `SPARROW_SLEEP_AFTER_MIN` | no | `azure`: the machine switches itself off after this many quiet minutes (15), never during a build (§6.6) |
+| `SPARROW_FRONT_URL`, `SPARROW_FRONT_SECRET` | with the above | the front door, told every minute that the machine is well |
 | `GATEWAY_SECRET` | **yes** | 32+ random chars. Office signs agent tokens with it, gateway checks them. Generate: `openssl rand -hex 32` |
 | `WORKSHOP_TOKEN` | **yes** | 24+ random chars. Office sends it on every call to the workshop. Generate: `openssl rand -base64 32` |
 | `WORKSHOP_URL` | no | default `http://127.0.0.1:8100` |
 | `SPARROW_BUILDER` | no | `agent` (default) or `sections`. `sections` builds in the office, next to the keys, so it only works with `SPARROW_AUTH=off`: with sign-in on the office refuses to start |
 | `SPARROW_DAILY_SPEND_USD` | no | LLM dollars per user per rolling 24 h, default 15, `0` = off. Checked before work starts, never during |
 | `SPARROW_TOTAL_DAILY_SPEND_USD` | no | the same for all users together, default 50 |
+| `SPARROW_MONTHLY_SPEND_USD` | on a server | the same for all users in one calendar month (UTC). Empty: no limit |
 | `SPARROW_EDIT_MAX_USD` | no | what one studio edit may cost before it is stopped and undone, default 15, `0` = off. For a stuck agent: real edits cost under $9. Builds have no such limit |
 | `SPARROW_UNCAPPED_USERS` | no | Auth0 user ids (comma-separated) without the per-user limits; the totals still apply |
 | `SPARROW_PREVIEW_URL` | on a server | where built sites are shown, each on `p-<key>.<this domain>` (§6.1). Default `http://localhost:3000` |
@@ -160,6 +165,84 @@ Then:
 no `SPARROW_AUTH=off`, the office refuses every request (503): it fails closed, not open.
 
 ---
+
+### 6.7 One container per project ("rooms")
+
+Instead of one workshop for everybody, each project can have a container of its own that opens when there is work and is deleted when there is not (`backend/src/sparrow/rooms.py`). The office keeps every project in `rooms/`, and shows finished sites from there with no container running. Reference sites are read and design pictures drawn in the project's container too, so the office needs neither Chromium nor bubblewrap. A room starts opening as soon as a run does, and when the owner of a finished site begins to type a request, so that it is ready when the work arrives.
+
+Try it on a laptop with Docker, with no key and no model:
+
+```bash
+docker build -f deploy/room/Dockerfile -t sparrow-room .
+cd backend && uv run python ../deploy/room/check.py <a site's workspace folder> 3
+```
+
+| Setting in `backend/.env` | What it does |
+|---|---|
+| `SPARROW_ROOMS` | `docker`, `azure`, or empty for one shared workshop |
+| `SPARROW_ROOM_LLM_URL` | where a room reaches the gateway, ending in `/llm/v1` |
+| `SPARROW_MAX_ROOMS` | rooms open at once, for everybody (5) |
+| `SPARROW_ROOM_IDLE_MIN` | minutes without use before a room is saved and deleted (5) |
+| `SPARROW_ROOM_IMAGE`, `SPARROW_ROOM_CPU` | the image, and CPUs per room (2; on Azure memory is twice that in GB) |
+| `SPARROW_ROOM_ENVIRONMENT`, `SPARROW_ROOM_REGION`, `SPARROW_OFFICE_PUBLIC_IP` | Azure only: the Container Apps environment's resource id, its region, and the one address a room answers |
+| `SPARROW_ROOM_REGISTRY_USER`, `SPARROW_ROOM_REGISTRY_PASSWORD` | Azure only: a read-only login for a private image |
+
+The Azure driver has not been run against Azure yet.
+
+### 6.8 The database
+
+Optional, and needed for the version with one container per project. With `DATABASE_URL` set, `backend/src/sparrow/db.py` keeps six small tables in Postgres and makes them by itself at the first start:
+
+| Table | One row is |
+|---|---|
+| `users` | a person, by their Auth0 id |
+| `projects` | a site: its owner, name, stage, and whether anybody may look at it |
+| `jobs` | one build or edit: waiting, running, or how it ended. This is the line people wait in |
+| `rooms` | one container: when it opened and when it closed |
+| `spending` | one paid call: when, which project, what it cost |
+| `imported` | how far each log file has been copied in |
+
+Websites, pictures, keys and passwords are not in it, and the workshop never gets its address.
+
+Try it on a laptop:
+
+```bash
+docker run -d --name sparrow-db -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=<choose one> -e POSTGRES_DB=sparrow postgres:15-alpine
+# backend/.env:  DATABASE_URL=postgresql://postgres:<that password>@127.0.0.1:5432/sparrow
+```
+
+A database on another machine must end with `?sslmode=require`, or the check before the start (`python -m sparrow.preflight office`) refuses it.
+
+- **Existing projects** are copied in at the first start. The folders and logs stay, as a second copy.
+- **If the database goes away**, work carries on from the files, an alert is sent once, and Sparrow tries again about every 15 seconds. What was missed is added afterwards, and nothing is counted twice.
+- **If the office restarts**, waiting builds go back in the line, and a build that was running carries on once if it is less than six hours old. An edit that was waiting or running is lost and must be asked for again.
+- **Start afresh:** stop the office and gateway, empty the database, start them. It fills again from the files; the history of `jobs` and `rooms` is the only thing lost.
+
+Its tests need an empty database that they may wipe: `TEST_DATABASE_URL=postgresql://... uv run pytest tests/test_db.py`. Without it they are skipped.
+
+### 6.9 How many people it can serve
+
+`deploy/load` runs the real office, gateway and database with a pretend AI, picture maker and containers, at the pace and with the file sizes of a real build. It needs Docker, no key, and costs nothing.
+
+```bash
+docker build -f deploy/room/Dockerfile -t sparrow-room .
+cd backend && uv run python ../deploy/load/material.py <a finished project> <its workspace, built> <cache/sources/.../extract.pkl> /tmp/material && cd ..
+SPEED=1 deploy/load/run.sh /tmp/material 40 100 40 4g      # builds, onlookers, rooms at once, memory
+```
+
+`SPEED=4` plays everything four times faster, and is four times the work. `PROFILE=1` prints what the time goes on, `TRACE=1` what the memory goes on.
+
+Measured on 2026-12-26 on a laptop, the office and gateway held to 2 CPUs:
+
+| | Builds at once | Others looking around | Memory | A page (typical / slowest 5%) |
+|---|---|---|---|---|
+| first version, `SPEED=4` | 5 | 20 | killed at 1 GB | |
+| now, `SPEED=4` | 5 | 20 | 661 MB | 14 ms / 54 ms |
+| now, real pace | 40 | 100 | 2.2 GB | 14 ms / 526 ms |
+
+All 40 finished, in about 13 minutes each. A build costs the office 16 to 20 seconds of processor time. Not in these figures: the console (Next.js), the operating system, real containers, and the limits of the AI provider.
+
+What it found, all fixed: every open tab held one of 40 threads (`api._tail`); every build opened its pictures six at a time (`memory.one_picture`); freed memory was never handed back (`memory.start`, and `MALLOC_ARENA_MAX` in the services).
 
 ## 3. Running on Linux (a dev box or a server)
 
@@ -478,7 +561,7 @@ sudo ufw allow 22 && sudo ufw allow 80 && sudo ufw allow 443 && sudo ufw enable
 
 - Ports 8000, 8001, 8100 and 3000 must **not** be reachable from outside.
 - **Set hard monthly budget caps in each provider's dashboard** (OpenAI / Azure / KIE). The
-  code has no per-project spend cap yet; a full site is ~$6–13, so the provider cap is the
+  code has a monthly cap (`SPARROW_MONTHLY_SPEND_USD`), but it counts only what it knows of; a full site is ~$6–13, so the provider cap is the
   real safety net. Use keys made for the demo, and rotate them afterwards.
 - Leave `SPARROW_LOG_PROMPTS` empty, so prompts are not written to logs the API serves.
 
@@ -604,6 +687,110 @@ from sparrow.workshop.config import WorkshopConfig; from sparrow.workshop import
 
 Every line must say `blocked`. Then run one site end to end: a build that finishes proves
 the gateway is reachable and the internet is not cut off.
+
+### 6.6 One server that sleeps (small budget)
+
+For a small alpha on a fixed credit. Office and workshop share one 2 CPU / 8 GB machine, which is
+off whenever nobody builds. What must always answer is on Cloudflare.
+
+```
+visitor ─► front door (Worker, always on): landing page, /start, "Preparing your workspace…"
+              │  a person clicks: starts the machine, about a minute
+              ▼
+           one server: console, office, gateway  (user sparrow)
+                       workshop                  (user sparrow-workshop: no keys, own firewall)
+              │  stamped requests
+              ▼
+           vault (Worker): the ElevenLabs key, daily limits
+```
+
+**Safer or cheaper?** §6.5 is safer: here an escape from the jail *and* from its Linux user
+through a hole in the kernel reaches the office's keys. The ElevenLabs key is out of reach
+either way. Update the machine's kernel (`unattended-upgrades` is on in Ubuntu; it needs a
+restart, which sleeping gives it).
+
+**Set up**, in this order:
+
+1. `REGION=indiasouthcentral MY_IP=<yours> deploy/azure/one-server.sh` on your computer.
+2. On the server: `sudo git clone <repo> /srv/sparrow && sudo /srv/sparrow/deploy/setup-one.sh`.
+   Fill in what it lists, run it again. Every isolation line must say `blocked`.
+3. Cloudflare Tunnel on the server, both domains to `http://127.0.0.1:3000` (§6.1). Install it as
+   a service, so it comes back after every sleep.
+4. The vault, then the front door: `cloudflare/README.md`.
+
+**When it sleeps.** 15 minutes after the last click, key or scroll in the console; an open tab
+alone does not count. Never during a build or an edit. When the day's hours (`HOURS_DAY`) or the
+month's (`HOURS_MONTH`) are used up, running builds finish and nothing new starts. The machine
+switches itself off; if it goes silent, the front door does it after 40 minutes.
+
+**Work on it in peace:** `sudo -u sparrow touch /srv/sparrow/logs/stay-awake` keeps it on for four
+hours.
+
+**Money.** A sleeping machine costs only its disk and its address (about $8 a month in all).
+Check the first week's bill against `HOURS_MONTH`. Switching off *inside* the machine
+(`shutdown`) keeps charging; only "Stopped (deallocated)" in the Azure portal is free.
+
+**Update:** touch `stay-awake`, `sudo -u sparrow git -C /srv/sparrow pull`, run `setup-one.sh`
+again, not while a site is building.
+
+### 6.10 One container per project, on Azure
+
+The version made to grow. The office sleeps when nobody builds, every project gets a container
+while there is work, and what must always answer is on Cloudflare's free plan.
+
+```
+visitor ─► front door (Worker, always on) ─► office (one VM, sleeps): website, API, gateway
+                    │                            │  makes and deletes        ▲ :443, signed token
+                    │ deletes what is left       ▼                          │
+                    └──────────────────────► rooms (one container per project; no keys)
+           office ─► Postgres (its address only)      office ─► vault (Worker): ElevenLabs key
+```
+
+| On Azure | File | About, a month |
+|---|---|---|
+| office, 2 CPU / 4 GB, asleep most of the time | `deploy/azure/office.bicep` | $6 for its disk and address, plus about $0.04 for each hour it is on |
+| Postgres B1ms, 32 GB | `database.bicep` | free for 12 months with Azure for Students |
+| image store (Standard) | `rooms.bicep` | free for 12 months with Azure for Students, else set `REGISTRY_TIER=Basic` ($5) |
+| rooms, 2 CPU / 4 GB each | made by the office | first 25 hours free, then about $0.22 an hour each |
+
+These are estimates; check the first week's bill.
+
+**Set up**, in this order:
+
+1. On your computer: install the Azure CLI, `az login`, start Docker. Then look, then make it:
+   `REGION=<region> MY_IP=<yours> LOOK=1 deploy/azure/setup.sh`, and the same without `LOOK=1`
+   and with `ALERT_EMAIL=<yours>`. It prints the next steps.
+2. On the server: `sudo git clone <repo> /srv/sparrow && sudo /srv/sparrow/deploy/setup-rooms.sh`.
+   Fill in what it lists as MISSING, run it again.
+3. Cloudflare Tunnel on the server, both domains to `http://127.0.0.1:3000` (§6.1), as a service.
+4. The vault, then the front door: `cloudflare/README.md`. Put `AZURE_ROOMS` in `wrangler.jsonc`
+   too. Then run `deploy/azure/setup.sh` once more: it gives the front door its password.
+5. Build one site. While it builds the portal shows one container app in `sparrow-rooms`; about five
+   minutes after the last use it is gone.
+
+**Who may do what.** The office's identity may make and delete container apps in `sparrow-rooms` and
+switch its own machine off. The front door's may start and stop that machine and delete container
+apps. The image login can read one image. A room has no identity and no key, and answers only the
+office's address, with a password of its own.
+
+**Open to the internet** on the office: port 443, two addresses, a signed token on each request
+(`deploy/caddy/Caddyfile`), because rooms have no fixed address to allow; and SSH from `MY_IP`.
+
+**If the office dies** its rooms would run on and cost money. The front door switches off a server
+that is silent for 40 minutes, and every five minutes deletes the rooms of a server that is off.
+
+**Spending on Discord.** The front door counts the hours of the office and the containers and
+multiplies them by the prices in `cloudflare/front/wrangler.jsonc`: a message each morning, and a
+warning at 50, 80 and 100% of the month's dollars, on an expensive day, and when the credit runs
+low. It warns; it stops nothing (`HOURS_DAY`, `HOURS_MONTH` and `SPARROW_MAX_ROOMS` do). It takes the
+database and the image store as free, and leaves out network traffic, so compare it with the credit in Azure's portal
+once a week and put the difference in `CREDIT_USED`. Azure's own budget emails at the same marks,
+if Azure allows one on the subscription.
+
+**A new address at home:** run `setup.sh` again with the new `MY_IP`. **Update:** touch
+`stay-awake` (§6.6), run `setup.sh` (it sends the new room image), then on the server
+`sudo -u sparrow git -C /srv/sparrow pull` and `setup-rooms.sh`, not while a site is building.
+**Remove all of it**, sites and database too: `az group delete -n sparrow-rooms` and `-n sparrow`.
 
 ---
 

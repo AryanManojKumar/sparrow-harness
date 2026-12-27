@@ -1,0 +1,9 @@
+{
+  "secret": "abababababababababababababababababababababababababababababababab",
+  "method": "POST",
+  "path": "/image",
+  "time": 1800000000,
+  "nonce": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "body": "{\"prompt\": \"a loaf \\u2013 \\u00fcn\\u00efcode\"}",
+  "stamp": "35022234cfb63327948a35ea9cfb3b6368efd832759cbdd3ebc37bdb4cf37e5b"
+}

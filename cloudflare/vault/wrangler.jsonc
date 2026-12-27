@@ -1,0 +1,22 @@
+{
+  // The one place the ElevenLabs key exists. See ../README.md.
+  "name": "sparrow-vault",
+  "main": "src/index.js",
+  "send_metrics": false,
+  "compatibility_date": "2026-06-01",
+  "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "LEDGER", "class_name": "Ledger" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Ledger"] }],
+  // Secrets are never written here: STAMP_SECRET, STAMP_SECRET_OLD (only while
+  // changing it), ELEVENLABS_API_KEY, BACKUP_LLM_KEY. `wrangler secret put NAME`.
+  "vars": {
+    "DAILY_IMAGES": "200",
+    "DAILY_VIDEOS": "20",
+    "DAILY_TEXT_CALLS": "1000",
+    "IMAGE_MODELS": "gpt-image-2",
+    "VIDEO_MODELS": "veo-3.1-generate-001",
+    // Backup text route. Empty: the vault refuses text calls.
+    "BACKUP_LLM_URL": "",
+    "TEXT_MODELS": ""
+  }
+}

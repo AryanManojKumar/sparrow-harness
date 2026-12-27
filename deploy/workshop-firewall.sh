@@ -24,6 +24,10 @@ WORKSHOP_USER="${WORKSHOP_USER:-sparrow}"
 GATEWAY_IP="${GATEWAY_IP:?set GATEWAY_IP to the office server private address}"
 GATEWAY_PORT="${GATEWAY_PORT:-8001}"
 METADATA=169.254.169.254
+# Azure's own service address: DNS, and settings no jail should read.
+PLATFORM=168.63.129.16
+# Ports of the office when it shares this machine (setup-one.sh). Empty otherwise.
+OFFICE_PORTS="${OFFICE_PORTS:-}"
 CHAIN=SPARROW-WORKSHOP
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
@@ -40,17 +44,34 @@ apply() {   # $1 = iptables | ip6tables
   # Jump from OUTPUT for this user only, exactly once.
   $t -C OUTPUT -m owner --uid-owner "$UID_" -j "$CHAIN" 2>/dev/null \
     || $t -I OUTPUT 1 -m owner --uid-owner "$UID_" -j "$CHAIN"
-  $t -A "$CHAIN" -o lo -j RETURN                                      # its own local servers
+  local port
+  # A jail shares this machine's ports. While the office restarts, code in one
+  # could listen on the office's port and be sent people's sign-ins. An answer
+  # from such a port never leaves, so nobody can be fooled by it.
+  for port in $OFFICE_PORTS; do
+    [ "$port" = 8100 ] || $t -A "$CHAIN" -p tcp --sport "$port" -j DROP
+  done
   $t -A "$CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  if [ "$t" = iptables ]; then
+    $t -A "$CHAIN" -d "$GATEWAY_IP" -p tcp --dport "$GATEWAY_PORT" -j RETURN
+  fi
+  # Before the loopback rule: on one machine the office is on loopback, and so is
+  # every address the machine has.
+  for port in $OFFICE_PORTS; do
+    $t -A "$CHAIN" -p tcp --dport "$port" -m addrtype --dst-type LOCAL \
+      -j REJECT --reject-with "$([ "$t" = iptables ] && echo icmp-admin-prohibited || echo icmp6-adm-prohibited)"
+  done
+  $t -A "$CHAIN" -o lo -j RETURN                                      # its own local servers
 }
 
 apply iptables
 # DNS: on Oracle (and most clouds) the resolver shares the metadata address.
 # Allow 53 there, refuse everything else on it — the metadata API is port 80.
-iptables -A "$CHAIN" -d "$METADATA" -p udp --dport 53 -j RETURN
-iptables -A "$CHAIN" -d "$METADATA" -p tcp --dport 53 -j RETURN
-iptables -A "$CHAIN" -d "$GATEWAY_IP" -p tcp --dport "$GATEWAY_PORT" -j RETURN
-for net in 169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10; do
+for dns in "$METADATA" "$PLATFORM"; do
+  iptables -A "$CHAIN" -d "$dns" -p udp --dport 53 -j RETURN
+  iptables -A "$CHAIN" -d "$dns" -p tcp --dport 53 -j RETURN
+done
+for net in "$PLATFORM" 169.254.0.0/16 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10; do
   iptables -A "$CHAIN" -d "$net" -j REJECT --reject-with icmp-admin-prohibited
 done
 iptables -A "$CHAIN" -j RETURN                                        # the internet

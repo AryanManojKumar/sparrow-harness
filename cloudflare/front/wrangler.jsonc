@@ -1,0 +1,45 @@
+{
+  // What answers on Sparrow's address while its server sleeps. See ../README.md.
+  "name": "sparrow-front",
+  "main": "src/index.js",
+  "send_metrics": false,
+  "compatibility_date": "2026-06-01",
+  "observability": { "enabled": true },
+  // A route, not a custom domain: behind it the same name is the Cloudflare
+  // Tunnel to the server, so there is no second address that skips this Worker.
+  // "routes": [{ "pattern": "sparrow.example/*", "zone_name": "sparrow.example" }],
+  "assets": {
+    "directory": "./public", "binding": "ASSETS",
+    "run_worker_first": true, "html_handling": "none", "not_found_handling": "none"
+  },
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "durable_objects": { "bindings": [{ "name": "KEEPER", "class_name": "Keeper" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Keeper"] }],
+  // Secrets, never written here: STAMP_SECRET (the server's SPARROW_FRONT_SECRET,
+  // not the vault's), TURNSTILE_SECRET, AZURE_CLIENT_SECRET, ALERT_WEBHOOK.
+  "vars": {
+    "HOURS_MONTH": "95",
+    "HOURS_DAY": "8",
+    "TURNSTILE_SITEKEY": "",
+    "AZURE_TENANT": "",
+    "AZURE_CLIENT": "",
+    // /subscriptions/<id>/resourceGroups/sparrow/providers/Microsoft.Compute/virtualMachines/<name>
+    "AZURE_VM": "",
+    // /subscriptions/<id>/resourceGroups/sparrow-rooms: containers left there while
+    // the server is off are deleted. Empty: there are none.
+    "AZURE_ROOMS": "",
+    // Spending, told on Discord (ALERT_WEBHOOK) each morning and at 50, 80 and 100% of
+    // MONTH_DOLLARS. An estimate, in dollars. Now and then compare it with the credit in
+    // Azure's portal, and put what this did not count in CREDIT_USED.
+    "VM_HOUR": "0.04",
+    "ROOM_HOUR": "0.22",
+    "ROOM_FREE_HOURS": "25",
+    "FIXED_MONTH": "6",
+    "MONTH_DOLLARS": "17",
+    "DAY_DOLLARS": "3",
+    "CREDIT": "100",
+    "CREDIT_USED": "0",
+    // {"core":"https://…","umbra-flats":"https://…"}: finished sites hosted elsewhere.
+    "SHOWCASE": "{}"
+  }
+}

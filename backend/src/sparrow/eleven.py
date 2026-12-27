@@ -45,6 +45,12 @@ class ElevenError(RuntimeError):
     pass
 
 
+def _base() -> str:
+    """The vault when there is one: then no ElevenLabs key is on this machine."""
+    from sparrow import vault
+    return vault.url() or BASE
+
+
 def _key() -> str:
     # The env var was written lowercase by hand more than once. Accept both
     # rather than fail on a name, but prefer the conventional one.
@@ -55,11 +61,15 @@ def _key() -> str:
 
 
 def _req(url: str, body: dict | None = None, *, timeout: float = 180.0) -> dict:
+    from sparrow import vault
+
+    data = json.dumps(body).encode() if body is not None else None
+    method = "POST" if body is not None else "GET"
+    headers = (vault.headers(method, url, data) if vault.url() else {"xi-api-key": _key()})
     r = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode() if body is not None else None,
-        headers={"xi-api-key": _key(), "Content-Type": "application/json"},
-        method="POST" if body is not None else "GET",
+        url, data=data, method=method,
+        # Cloudflare turns away Python's default name before the vault sees it.
+        headers={**headers, "Content-Type": "application/json", "User-Agent": "sparrow/1.0"},
     )
     try:
         with urllib.request.urlopen(r, timeout=timeout) as resp:
@@ -118,7 +128,7 @@ def _run(kind: str, payload: dict) -> bytes:
         return ElevenError(msg)
 
     try:
-        res = _req(f"{BASE}/{kind}", payload)
+        res = _req(f"{_base()}/{kind}", payload)
     except Exception as e:
         media.refund(claim)
         raise _fail(f"create failed: {str(e)[:180]}") from e
@@ -132,7 +142,7 @@ def _run(kind: str, payload: dict) -> bytes:
     deadline = time.monotonic() + TIMEOUT
     seen = None
     while True:
-        st = _req(f"{BASE}/{kind}/{gid}")
+        st = _req(f"{_base()}/{kind}/{gid}")
         status = st.get("status")
         # Transitions only. Polling every 5s for 155s would otherwise put 31
         # identical "pending" lines in the log for one video.

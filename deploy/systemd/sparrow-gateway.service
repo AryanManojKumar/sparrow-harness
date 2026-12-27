@@ -10,6 +10,9 @@ User=sparrow
 Group=sparrow
 WorkingDirectory=/srv/sparrow/backend
 Environment=PYTHONUTF8=1
+# Without it Python keeps the memory of every picture it ever opened: a 1 GB
+# machine died with five builds at once (RUNNING.md, section 6.9).
+Environment=MALLOC_ARENA_MAX=2
 # Bound to the PRIVATE address only: reachable from the workshop server across
 # the VCN, never from the internet. Set OFFICE_PRIVATE_IP in this file.
 EnvironmentFile=/etc/sparrow/office.env

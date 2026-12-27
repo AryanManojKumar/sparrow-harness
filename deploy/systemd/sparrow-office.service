@@ -10,6 +10,9 @@ User=sparrow
 Group=sparrow
 WorkingDirectory=/srv/sparrow/backend
 Environment=PYTHONUTF8=1
+# Without it Python keeps the memory of every picture it ever opened: a 1 GB
+# machine died with five builds at once (RUNNING.md, section 6.9).
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/home/sparrow/.local/bin/uv run --frozen sparrow serve --host 127.0.0.1 --port 8000
 Restart=on-failure
 RestartSec=5

@@ -1,0 +1,16 @@
+# OFFICE server. One look at whether anyone needs this machine; switches it off
+# when nobody does (backend/src/sparrow/sleeper.py). Does nothing without
+# SPARROW_SLEEP=azure in backend/.env. Started by sparrow-sleeper.timer.
+[Unit]
+Description=Sparrow sleeper (one check)
+
+[Service]
+Type=oneshot
+User=sparrow
+Group=sparrow
+WorkingDirectory=/srv/sparrow/backend
+Environment=PYTHONUTF8=1
+ExecStart=/home/sparrow/.local/bin/uv run --frozen python -m sparrow.sleeper
+TimeoutStartSec=120
+NoNewPrivileges=yes
+PrivateTmp=yes
