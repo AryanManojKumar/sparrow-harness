@@ -14,7 +14,7 @@ umask 077
 REGION="${REGION:?for example eastasia}"
 MY_IP="${MY_IP:?your own public address, the only one SSH will accept}"
 GROUP="${GROUP:-sparrow}"
-BUDGET="${BUDGET:-17}"          # dollars a month: a $100 credit over six months
+BUDGET="${BUDGET:-17}"          # US dollars a month: a $100 credit over six months
 KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519.pub}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 say() { printf '\n==> %s\n' "$*"; }
@@ -174,17 +174,36 @@ say "Azure's own budget, beside the messages on Discord"
 if [ -z "${ALERT_EMAIL:-}" ]; then
   echo "NOT DONE: give ALERT_EMAIL"
 else
-  EMAIL="$ALERT_EMAIL" AMOUNT="$BUDGET" node -e 'const e = process.env, now = new Date();
+  budget() {   # $1 = amount, in the account's own currency
+  EMAIL="$ALERT_EMAIL" AMOUNT="$1" node -e 'const e = process.env, now = new Date();
     const first = (years) => new Date(Date.UTC(now.getUTCFullYear() + years, now.getUTCMonth(), 1)).toISOString();
     const at = (threshold, thresholdType) => ({ enabled: true, operator: "GreaterThanOrEqualTo", threshold, thresholdType, contactEmails: [e.EMAIL] });
     console.log(JSON.stringify({ properties: { category: "Cost", amount: Number(e.AMOUNT), timeGrain: "Monthly",
       timePeriod: { startDate: first(0), endDate: first(1) },
       notifications: { half: at(50, "Actual"), most: at(80, "Actual"), all: at(100, "Actual"), soon: at(100, "Forecasted") } } }))' > "$TMP/budget.json"
+  az rest --method put --url "$URL" --body "@$(native "$TMP/budget.json")" -o none
+  }
+  # A budget has no currency of its own: 17 on an account in rupees is 17 rupees.
+  # Azure's price list gives the rate.
+  rate() {
+    local list="https://prices.azure.com/api/retail/prices?\$filter=armRegionName%20eq%20'eastasia'%20and%20armSkuName%20eq%20'Standard_B2als_v2'%20and%20priceType%20eq%20'Consumption'"
+    { curl -fsS "$list&currencyCode='USD'"; echo; curl -fsS "$list&currencyCode='$1'"; } | node -e '
+      const [usd, own] = require("fs").readFileSync(0, "utf8").trim().split("\n").map((l) => JSON.parse(l).Items);
+      const a = usd.find((i) => i.retailPrice > 0), b = own.find((i) => i.meterId === a.meterId && i.type === a.type && i.productName === a.productName && i.skuName === a.skuName);
+      console.log(b.retailPrice / a.retailPrice)'
+  }
   URL="https://management.azure.com/subscriptions/$SUB/providers/Microsoft.Consumption/budgets/$GROUP?api-version=2023-11-01"
   if az rest --method get --url "$URL" -o none 2>/dev/null; then
     echo "there is one already (change it in the portal: Cost Management, Budgets)"
-  elif az rest --method put --url "$URL" --body "@$(native "$TMP/budget.json")" -o none; then
-    echo "emails at 50, 80 and 100% of \$$BUDGET a month. It warns; it stops nothing."
+  elif budget "$BUDGET"; then
+    UNIT="$(az rest --method get --url "$URL" --query properties.currentSpend.unit -o tsv | tr -d '\r')"
+    AMOUNT="$BUDGET"
+    if [ -n "$UNIT" ] && [ "$UNIT" != USD ]; then
+      RATE="$(rate "$UNIT")" || die "no exchange rate for $UNIT; set the budget in the portal"
+      AMOUNT="$(node -p "Math.round($BUDGET * $RATE)")"
+      budget "$AMOUNT"
+    fi
+    echo "emails at 50, 80 and 100% of $AMOUNT ${UNIT:-USD} (\$$BUDGET) a month. It warns; it stops nothing."
   else
     echo "NOT DONE: Azure refused, as it may for a student subscription. Discord still warns."
   fi

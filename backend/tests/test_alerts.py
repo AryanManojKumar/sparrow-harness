@@ -4,7 +4,7 @@ What they hold:
 
 - one message per kind of problem per quiet window; repeats are counted and
   reported with the next one
-- a model call failing once is a retry, three times in ten minutes an alert
+- a model call failing is an alert at once, its repeats are folded
 - every secret value in the environment is blanked before a message leaves
 - the events that alert are the ones telemetry already writes: exceptions,
   failed model calls, 5xx, failed run stages, browser crashes, studio errors
@@ -110,12 +110,12 @@ def _llm_failure():
                       cost=0, duration_ms=1, error="503 upstream")
 
 
-def test_one_failed_model_call_is_a_retry_three_are_an_outage(sent):
+def test_the_first_failed_model_call_is_told_and_repeats_are_folded(sent):
+    _llm_failure()
+    assert len(sent) == 1 and "m1" in sent[0] and "503 upstream" in sent[0]
     _llm_failure()
     _llm_failure()
-    assert sent == []
-    _llm_failure()
-    assert len(sent) == 1 and "m1" in sent[0]
+    assert len(sent) == 1
 
 
 def test_a_5xx_alerts_and_a_4xx_does_not(sent):

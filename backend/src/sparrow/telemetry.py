@@ -206,9 +206,10 @@ def _alert(ev: Event) -> None:
     where = f"project {ev.project}" if ev.project and ev.project != "_api" else "no project"
     ctx = f"{where} · trace {ev.trace_id or '-'}"
     if ev.kind == "error" and "error" in ev.data and "model" in ev.data:
-        # One failed call is a retry; three in ten minutes is an outage.
+        # The first one already: a refused call can be all a visitor sees. Repeats
+        # are counted into the next message (`alerts.QUIET_S`).
         alerts.notify(f"provider:{ev.data['model']}", f"Model calls failing: {ev.data['model']}",
-                      f"{ev.message}\n{ev.data['error']}\n{ctx}", at=3, within=600)
+                      f"{ev.message}\n{ev.data['error']}\n{ctx}")
     elif ev.kind == "error":
         sig = re.sub(r"\d+", "#", ev.message.split("\n", 1)[0])[:160]
         alerts.notify(f"error:{sig}", f"Error: {ev.message[:150]}",

@@ -13,8 +13,8 @@ Three rules keep it usable:
 - **Grouped.** One message per kind of problem per window
   (`SPARROW_ALERT_QUIET_S`, default 15 min); the next one says how many were
   folded into it. A provider outage is one alert, not two hundred.
-- **Thresholds where one is noise.** A single model call failing is a retry;
-  three in ten minutes is an outage. `notify(..., at=3, within=600)`.
+- **Thresholds where one is noise.** `notify(..., at=3, within=600)`. Not for
+  model calls: the first refusal is told, since the visitor saw it fail.
 - **Never in the way.** Sent from a background thread with a short timeout;
   a slow or broken webhook can neither fail nor delay the request that saw
   the error. And every secret value in the environment is blanked from the
