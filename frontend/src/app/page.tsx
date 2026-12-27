@@ -1,3 +1,4 @@
+import { ActivitySignal } from "@/components/activity-signal";
 import { ConsoleBackdrop } from "@/components/console-backdrop";
 import { TopBar } from "@/components/top-bar";
 import { PromptConsole } from "@/components/prompt-console";
@@ -6,6 +7,7 @@ import { ProjectList } from "@/components/project-list";
 export default function Home() {
   return (
     <div className="flex min-h-screen flex-col">
+      <ActivitySignal />
       <ConsoleBackdrop />
       <TopBar />
       {/* The console stays the hero — centred in the first screenful with the

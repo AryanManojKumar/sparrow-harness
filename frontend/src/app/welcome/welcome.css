@@ -7,7 +7,8 @@
  * the finished page laid flat and every step readable. */
 
 .welcome {
-  --dusk: oklch(0.8 0.12 72);
+  --link: oklch(0.8 0.12 72);
+  --shade: oklch(0.45 0.09 265);
   /* Core's own page colour, for the sheet its parts land on. */
   --paper: oklch(0.994 0.002 90);
   --paper-line: oklch(0.85 0.03 80);
@@ -16,13 +17,13 @@
   --my: 0;
   position: relative;
   overflow-x: clip;
-  background: var(--background);
 }
 
 .welcome-display {
-  font-family: var(--font-welcome), ui-serif, Georgia, serif;
-  letter-spacing: -0.025em;
-  line-height: 1.04;
+  font-family: var(--font-welcome), ui-sans-serif, system-ui, sans-serif;
+  font-weight: 400;
+  letter-spacing: -0.03em;
+  line-height: 1.08;
   text-wrap: balance;
 }
 
@@ -38,24 +39,36 @@
 
 .welcome a:focus-visible,
 .film-toggle:focus-visible {
-  outline: 2px solid var(--dusk);
+  outline: 2px solid var(--link);
   outline-offset: 4px;
 }
 
-.welcome-signin,
-.welcome-textlink {
+.welcome-signin {
   padding-block: 0.6rem;
+  font-weight: 500;
   text-decoration: underline;
   text-decoration-color: transparent;
   text-underline-offset: 0.4em;
   transition: text-decoration-color 200ms;
 }
-.welcome-textlink {
-  text-decoration-color: oklch(1 0 0 / 35%);
+.welcome-signin:hover {
+  text-decoration-color: currentcolor;
 }
-.welcome-signin:hover,
-.welcome-textlink:hover {
-  text-decoration-color: var(--dusk);
+
+/* The console's sky (ConsoleBackdrop) stays put behind the whole page. Its
+ * colour wash is painted once, at the top of the body, so without this the
+ * page went flat black one screen down. */
+.welcome::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -4;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 75% 60% at 18% 0%, oklch(0.3 0.045 275 / 55%), transparent 70%),
+    radial-gradient(ellipse 70% 55% at 88% 8%, oklch(0.26 0.05 255 / 50%), transparent 70%),
+    radial-gradient(ellipse 120% 62% at 50% 112%, oklch(0.36 0.075 262 / 75%), transparent 75%),
+    linear-gradient(to bottom, oklch(0.15 0.028 268), oklch(0.12 0.024 262));
 }
 
 /* ── film ─────────────────────────────────────────────────────────────── */
@@ -83,7 +96,7 @@
 .film-toggle {
   position: absolute;
   right: clamp(1.5rem, 4vw, 4rem);
-  bottom: 2rem;
+  bottom: 5.5rem;
   z-index: 5;
   display: grid;
   place-items: center;
@@ -99,34 +112,35 @@
 
 .hero {
   position: relative;
-  min-height: max(100svh, 40rem);
-  perspective: 1400px;
+  min-height: max(100svh, 38rem);
 }
+/* The film sits low and runs out into the page's own sky at both ends, so the
+ * words stand on open sky and the sparrow, large at first, starts below them. */
 .hero-frame {
-  --focus: 45% 50%;
+  --focus: 50% 60%;
   position: absolute;
-  inset: 0;
+  inset: 21% 0 -12%;
   overflow: hidden;
-  transform-origin: 50% 100%;
-}
-/* Holds the words on the dark side of the sky, and lets the film run out into
- * the page below. */
-.hero-frame::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background:
-    linear-gradient(to top, var(--background), transparent 34%),
-    linear-gradient(to right, oklch(0.07 0.006 260 / 82%) 12%, transparent 60%);
+  mask-image: linear-gradient(to bottom, transparent, black 26%, black 62%, transparent 96%);
 }
 .hero-copy {
   position: absolute;
-  bottom: clamp(3.5rem, 11vh, 8rem);
-  left: clamp(1.5rem, 4vw, 4rem);
-  width: min(44rem, 52vw);
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: clamp(6.5rem, 15svh, 9rem) 1.5rem clamp(4rem, 15svh, 9rem);
+  text-align: center;
 }
 .hero-title {
-  font-size: clamp(2.5rem, 4.3vw, 4.75rem);
+  font-size: clamp(2.4rem, 4.9vw, 5.75rem);
+}
+.hero-line {
+  margin-top: 1.25rem;
+  color: color-mix(in oklab, var(--foreground) 80%, transparent);
+  font-size: clamp(1.0625rem, 1.3vw, 1.3rem);
+  text-wrap: balance;
 }
 
 /* ── the page coming together ─────────────────────────────────────────── */
@@ -143,6 +157,7 @@
 }
 .assembly-step {
   max-width: 27rem;
+  text-wrap: pretty;
 }
 .assembly-page {
   position: relative;
@@ -163,8 +178,13 @@
 /* ── the sites ────────────────────────────────────────────────────────── */
 
 .showcase {
-  padding-block: 9rem 4rem;
+  padding-block: 9rem 6rem;
   scroll-margin-top: 2rem;
+}
+.showcase-title {
+  padding-inline: 1.5rem;
+  font-size: clamp(2.5rem, 5vw, 5.25rem);
+  text-align: center;
 }
 .showcase-site {
   padding: 6rem clamp(1.25rem, 4vw, 4rem);
@@ -183,7 +203,7 @@
   border-radius: 10px;
   box-shadow:
     0 0 0 1px oklch(1 0 0 / 14%),
-    0 50px 120px -30px oklch(0.45 0.09 265 / 55%);
+    0 50px 110px -35px color-mix(in oklab, var(--shade) 55%, transparent);
 }
 .showcase-screen img {
   width: 100%;
@@ -198,7 +218,8 @@
   align-items: center;
   gap: 0.4rem;
   margin-top: 1.25rem;
-  color: var(--dusk);
+  font-weight: 500;
+  color: var(--link);
 }
 .showcase-open svg {
   transition: transform 200ms ease-out;
@@ -210,26 +231,40 @@
 /* ── the end ──────────────────────────────────────────────────────────── */
 
 .finale {
-  --focus: 50% 60%;
+  --focus: 45% 50%;
   position: relative;
-  min-height: max(100svh, 38rem);
+  min-height: max(110svh, 42rem);
 }
 .finale .film {
-  mask-image: linear-gradient(to bottom, transparent, black 30%);
+  mask-image: linear-gradient(to bottom, transparent, black 34%, black 72%, transparent);
 }
-/* The words above the horizon and the button below it, so the sparrow leaves
- * between them and is never behind either once it is small. */
+/* Holds the words on the dark side of the sky. */
+.finale .film::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to right,
+    color-mix(in oklab, var(--background) 80%, transparent) 12%,
+    transparent 60%
+  );
+}
 .finale-copy {
   position: absolute;
   inset: 0;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: space-between;
-  padding: 13svh 1.5rem 20svh;
-  text-align: center;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2.5rem;
+  padding: 10svh clamp(1.5rem, 4vw, 4rem) 0;
+}
+.finale-title {
+  font-size: clamp(2.75rem, 5.6vw, 6.5rem);
 }
 .welcome-footer {
+  position: absolute;
+  inset: auto 0 0;
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
@@ -247,45 +282,46 @@
   }
 }
 
-/* Upright screens, phone or tablet: the sparrow flies above the words instead
- * of beside them; a tall frame has no empty sky to its left. film.tsx picks the
- * narrower film with the same query. */
+/* Upright screens: a tall frame has no empty sky to the bird's left, so it
+ * flies above the words. film.tsx picks the narrower film with this query. */
 @media (max-aspect-ratio: 1/1) {
-  .hero-frame {
+  .finale {
     --focus: 68% 50%;
+  }
+  .finale .film {
     inset: 0 0 auto;
-    height: 62svh;
+    height: 68svh;
+    mask-image: linear-gradient(to bottom, transparent, black 30%, black 60%, transparent);
   }
-  .hero-frame::after {
-    background: linear-gradient(to top, var(--background), transparent 45%);
+  .finale .film::after {
+    content: none;
   }
-  .hero-copy {
-    right: 1.5rem;
-    bottom: 2.5rem;
-    width: auto;
-  }
-  .hero .film-toggle {
-    top: 5.5rem;
-    bottom: auto;
+  .finale-copy {
+    align-items: center;
+    justify-content: flex-end;
+    padding-bottom: 11rem;
+    text-align: center;
   }
 }
 
 /* ── motion ───────────────────────────────────────────────────────────── */
 
 @media (prefers-reduced-motion: no-preference) and (scripting: enabled) {
-  /* The sky tips back and sinks away, as if the reader climbed out of it. */
-  .hero-frame {
-    transform: translate3d(0, calc(var(--p) * 18%), 0) rotateX(calc(var(--p) * 42deg))
-      scale(calc(1 - var(--p) * 0.22));
-    opacity: calc(1 - var(--p) * 0.75);
-    will-change: transform, opacity;
-  }
+  /* The sky stays behind a little as the reader leaves it. */
   .hero .film {
-    transform: translate3d(calc(var(--mx) * -10px), calc(var(--my) * -6px), 0) scale(1.03);
+    transform: translate3d(calc(var(--mx) * -8px), calc(var(--p) * 14% + var(--my) * -5px), 0)
+      scale(1.04);
+    will-change: transform;
+  }
+  .hero-copy {
+    transform: translate3d(0, calc(var(--p) * 22%), 0);
+    opacity: calc(1 - var(--p) * 1.7);
   }
 
   .assembly {
     height: 420vh;
+    /* Its loose parts float high; this keeps them out of the opening. */
+    margin-top: 24vh;
   }
   .assembly-view {
     position: sticky;
@@ -329,7 +365,7 @@
     will-change: transform;
   }
   .assembly-page {
-    box-shadow: 0 60px 140px -30px oklch(0.45 0.09 265 / 60%);
+    box-shadow: 0 60px 120px -40px color-mix(in oklab, var(--shade) 55%, transparent);
   }
   .assembly-layer {
     --t: clamp(0, (var(--p) - 0.2 - var(--lands) * 0.09) / 0.24, 1);

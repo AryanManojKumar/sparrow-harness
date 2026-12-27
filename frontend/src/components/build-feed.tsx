@@ -159,6 +159,9 @@ export function BuildFeed({
   onAnswerGate: (payload: GateAnswer) => void;
 }) {
   const logRef = useRef<HTMLDivElement>(null);
+  const limitReached = /\bAI limit\b/.test(errorMessage ?? "");
+  // Nothing is lost at a limit, so nothing has to be started over.
+  const canRetry = limitReached || /\bAI budget\b/.test(errorMessage ?? "");
   const statuses = useMemo(() => stageStatuses(events, stoppedStage), [events, stoppedStage]);
 
   useEffect(() => {
@@ -293,15 +296,25 @@ export function BuildFeed({
           <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-3.5">
             <div className="mb-1 flex items-center gap-2 text-sm font-medium text-destructive">
               <AlertTriangle className="size-3.5" />
-              Run stopped
+              {limitReached ? "AI limit reached" : canRetry ? "Sparrow is busy" : "Run stopped"}
             </div>
             <p className="mb-3 text-xs text-muted-foreground">{errorMessage}</p>
-            <Link
-              href="/"
-              className="text-xs font-medium text-foreground underline underline-offset-2"
-            >
-              Start over
-            </Link>
+            {canRetry ? (
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="text-xs font-medium text-foreground underline underline-offset-2"
+              >
+                Try again
+              </button>
+            ) : (
+              <Link
+                href="/"
+                className="text-xs font-medium text-foreground underline underline-offset-2"
+              >
+                Start over
+              </Link>
+            )}
           </div>
         )}
 

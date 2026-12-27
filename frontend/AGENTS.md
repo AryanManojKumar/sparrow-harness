@@ -178,12 +178,20 @@ serves nothing else. Rules:
 
 What a signed-out visitor to `/` gets; public in `src/proxy.ts`, static, and it calls no API.
 
+The server sleeps when nobody builds. `/welcome`, `/start` and `/waking` are then served by the
+front door (`cloudflare/front`) from files `collect.mjs` saved out of a production build, so they
+**must stay static** and link to other pages with a plain `<a>`, never a client navigation. After
+changing one, that Worker is deployed again. `/start` keeps what the visitor typed in
+`localStorage` (`src/lib/first-prompt.ts`) until they send it.
+
 - One client component writes scroll and cursor position to CSS variables; all movement is
   `transform`/`opacity` in `welcome.css`, inside one `prefers-reduced-motion` block. The page
   must stay complete without it.
+- Same scheme as the console: its theme tokens and its backdrop (`ConsoleBackdrop`), which stays
+  behind the whole page. Give a section no solid background, or that sky disappears.
 - Films load only after the page has, never before; the still is the LCP.
 - "Open the site" goes through `/showcase/<name>`, which looks up that day's preview address.
-  Only sites in the office's `SPARROW_SHOWCASE` open. The pictures in `public/welcome/` are
+  Only sites in the office's `SPARROW_SHOWCASE` open. `core-*` and `*-page` in `public/welcome/` are
   captures of the real sites: recapture them when a site changes.
 
 ## AI output is untrusted text
@@ -213,7 +221,8 @@ Auth0, as a backend-for-frontend: **the browser never holds a token.**
 
 ## Security
 
-No secrets in the bundle. No external scripts or stylesheets — fonts through `next/font`.
+No secrets in the bundle. No external scripts or stylesheets — fonts through `next/font`. One
+exception: Cloudflare Turnstile (`src/lib/waking.ts`), loaded only when a sleeping server must be woken.
 External links get `rel="noopener noreferrer"`. The user's prompt, brief and reference
 URLs never go into a URL or query string (they travel via `sessionStorage`); routes carry
 only the project id. Hiding a button is not authorisation — the API decides.

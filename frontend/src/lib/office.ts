@@ -140,6 +140,19 @@ export async function forwardPreview(request: NextRequest, key: string): Promise
   return new Response(withInspector(await res.text()), { status: 200, headers: res.headers });
 }
 
+/** Whether the office answers yet (`/ready`). */
+export async function officeReady(): Promise<boolean> {
+  try {
+    const res = await fetch(`${OFFICE}/health`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(3000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 /** Where a site on the landing page is open to anyone right now, or null when
  *  the office does not list it (`SPARROW_SHOWCASE`) or cannot be reached. */
 export async function showcaseAddress(name: string): Promise<string | null> {

@@ -38,7 +38,7 @@ const SITES = [
 export function Showcase() {
   return (
     <div id="sites" className="showcase">
-      <h2 className="welcome-display mx-auto max-w-6xl px-6 text-4xl sm:text-5xl lg:text-7xl">
+      <h2 className="welcome-display showcase-title">
         Three sites.
         <br />
         Nothing alike.
@@ -64,7 +64,9 @@ export function Showcase() {
             </span>
             <span className="showcase-caption">
               <span className="welcome-display block text-3xl lg:text-4xl">{site.name}</span>
-              <span className="mt-2 block max-w-md text-muted-foreground">{site.line}</span>
+              <span className="mt-3 block max-w-md text-pretty text-muted-foreground">
+                {site.line}
+              </span>
               <span className="showcase-open">
                 Open the site <ArrowUpRight className="size-4" />
               </span>

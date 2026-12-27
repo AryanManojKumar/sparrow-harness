@@ -253,6 +253,11 @@
   animation: mark-in 180ms ease-out both;
 }
 
+/* /waking: the wait has no measurable progress, so the bar only says "alive". */
+.waking-bar {
+  animation: canvas-sweep 1.6s ease-in-out infinite alternate;
+}
+
 @keyframes mark-in {
   from {
     opacity: 0;
@@ -261,7 +266,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .mark-in {
+  .mark-in,
+  .waking-bar {
     animation: none;
   }
 }

@@ -23,18 +23,15 @@ const LAYERS = [
 const STEPS = [
   {
     title: "Describe your business",
-    body: "What you do, who it is for, and two websites you like.",
-    note: "A few sentences are enough to begin.",
+    body: "What you do, who it is for, and two websites you like. A few sentences are enough.",
   },
   {
     title: "Bring your own photos",
-    body: "Sparrow comes back with a plan: design directions, the words, and a list of the pictures it needs.",
-    note: "Upload your logo and your photos, and fix any fact. The build waits for your yes.",
+    body: "Sparrow comes back with a plan. Add your logo and pictures, fix any fact, and it builds when you say yes.",
   },
   {
     title: "Get your site",
-    body: "Every photo on this page is the restaurant’s own.",
-    note: "Want something different? Point at it and say what to change.",
+    body: "Every photo on this one is the restaurant’s own. To change something, point at it and say what you want.",
   },
 ] as const;
 
@@ -51,9 +48,8 @@ export function Assembly() {
                 className="assembly-step"
                 style={{ "--i": i } as React.CSSProperties}
               >
-                <h3 className="welcome-display text-4xl lg:text-5xl">{step.title}</h3>
-                <p className="mt-5 text-lg leading-relaxed text-foreground/90">{step.body}</p>
-                <p className="mt-3 leading-relaxed text-muted-foreground">{step.note}</p>
+                <h3 className="welcome-display text-4xl lg:text-[3.25rem]">{step.title}</h3>
+                <p className="mt-5 text-lg leading-relaxed text-muted-foreground">{step.body}</p>
               </li>
             ))}
           </ol>

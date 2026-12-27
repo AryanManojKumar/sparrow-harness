@@ -7,6 +7,7 @@ import { ArrowUp, Loader2, Mic } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { hasPlaceholder, nextPlaceholder, suggest, type Suggestion } from "@/lib/suggest";
 import { slugify } from "@/lib/api";
+import { clearFirstPrompt, readFirstPrompt } from "@/lib/first-prompt";
 import { extractUrls, isHttpUrl } from "@/lib/urls";
 import { SparrowMark } from "@/components/sparrow-mark";
 import { ReferenceSiteRow } from "@/components/reference-site-row";
@@ -128,6 +129,19 @@ export function PromptConsole() {
     textareaRef.current.setSelectionRange(sel[0], sel[1]);
   }, [value]);
 
+  // What they typed on /start, before signing up. Placed as if typed, except that
+  // it asks for no suggestions: those cost money and nobody asked. In a microtask
+  // because the server renders the box empty, so it cannot be the initial state.
+  const absorbRef = useRef(absorbUrls);
+  useEffect(() => {
+    void Promise.resolve(readFirstPrompt()).then((saved) => {
+      if (!saved) return;
+      setValue((now) => now || saved);
+      setHasTyped(true);
+      absorbRef.current(saved);
+    });
+  }, []);
+
   /** Pull any URL in the prompt into the reference list, minus dismissed ones. */
   function absorbUrls(text: string) {
     const found = extractUrls(text).filter((u) => !dismissedRef.current.has(u.toLowerCase()));
@@ -143,6 +157,7 @@ export function PromptConsole() {
 
   function handleChange(next: string) {
     setValue(next);
+    if (!next) clearFirstPrompt();
     scheduleSuggest(next);
     if (next.length > 0 && !hasTyped) setHasTyped(true);
     absorbUrls(next);
@@ -231,6 +246,7 @@ export function PromptConsole() {
     }
     setUrlError(null);
     setIsStarting(true);
+    clearFirstPrompt();
 
     // The actual interview + project-creation + first run leg happen on the
     // /build screen, where progress is visible — this just hands off what

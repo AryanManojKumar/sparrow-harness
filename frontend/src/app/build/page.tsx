@@ -1,5 +1,6 @@
 import { Suspense } from "react";
 
+import { ActivitySignal } from "@/components/activity-signal";
 import { BuildWorkspace } from "@/components/build-workspace";
 import { WorkspaceShell } from "@/components/workspace-frame";
 
@@ -17,8 +18,11 @@ import { WorkspaceShell } from "@/components/workspace-frame";
  */
 export default function BuildPage() {
   return (
-    <Suspense fallback={<WorkspaceShell />}>
-      <BuildWorkspace />
-    </Suspense>
+    <>
+      <ActivitySignal />
+      <Suspense fallback={<WorkspaceShell />}>
+        <BuildWorkspace />
+      </Suspense>
+    </>
   );
 }

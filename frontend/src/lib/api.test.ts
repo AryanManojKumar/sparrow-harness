@@ -1,6 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { advance, listProjects, projectStatus, slugify, studioTurn, studioUndo } from "@/lib/api";
+import {
+  advance,
+  interview,
+  listProjects,
+  projectStatus,
+  slugify,
+  studioRoom,
+  studioTurn,
+  studioUndo,
+} from "@/lib/api";
 
 const API = "/api";
 
@@ -78,6 +87,20 @@ describe("studio", () => {
       method: "POST",
       body: JSON.stringify({ checkpoint_id: "previous" }),
     });
+  });
+
+  it("studioRoom_refusedOrOffline_staysQuiet", async () => {
+    const calls = stubFetch(json({ detail: "too many" }, 429));
+    await studioRoom("p1");
+    expect(calls[0]).toMatchObject({
+      url: `${API}/v1/projects/p1/studio/room`,
+      method: "POST",
+    });
+  });
+
+  it("interview_atALimit_saysOnlyTheReason", async () => {
+    stubFetch(json({ status: 429, detail: "Today's AI limit is reached." }, 429));
+    await expect(interview("a bakery")).rejects.toThrow(/^Today's AI limit is reached\.$/);
   });
 
   it("studioTurn_problemDetail_surfacesTheDetailString", async () => {

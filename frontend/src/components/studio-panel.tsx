@@ -32,6 +32,7 @@ import {
   getStudioCheckpoints,
   getStudioSuggestions,
   studioRestore,
+  studioRoom,
   studioTurn,
   studioUndo,
   stopRun,
@@ -515,6 +516,14 @@ export function StudioPanel({
   const [suggestError, setSuggestError] = useState(false);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [draft, setDraft] = useState("");
+  // Opening the site's container takes a while, so it starts with the first words.
+  const roomAskedAt = useRef(0);
+  const writing = draft.trim().length > 2;
+  useEffect(() => {
+    if (!writing || Date.now() - roomAskedAt.current < 5 * 60_000) return;
+    roomAskedAt.current = Date.now();
+    void studioRoom(projectId);
+  }, [writing, projectId]);
   // What the first version was built without asking: the owner's own images,
   // logo and facts, asked now that there is a page to point at.
   const [followups, setFollowups] = useState<Followups | null>(null);

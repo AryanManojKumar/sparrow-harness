@@ -7,8 +7,9 @@ import { useEffect, useRef, useState } from "react";
 /**
  * A background film. The still is what the page loads and is measured on; the
  * film is fetched only after the page has finished loading and only when it is
- * near the screen, then fades in over the still. `once` plays it a single time,
- * as the reader arrives, and rests on the last frame, which is its still.
+ * near the screen, then fades in over the still, which is its first frame: with
+ * any other frame, two sparrows show while one fades into the other. `once`
+ * plays it a single time, as the reader arrives, and rests on the last frame.
  *
  * People who asked for less motion or less data keep the still. Everyone else
  * gets a pause button, because it moves for longer than five seconds.
@@ -26,6 +27,7 @@ export function Film({
   const stopped = useRef(false);
   const [playing, setPlaying] = useState(false);
   const [ready, setReady] = useState(false);
+  const [ended, setEnded] = useState(false);
 
   useEffect(() => {
     const video = ref.current;
@@ -87,9 +89,10 @@ export function Film({
             setPlaying(true);
           }}
           onPause={() => setPlaying(false)}
+          onEnded={() => setEnded(true)}
         />
       </div>
-      {ready && (
+      {ready && !ended && (
         <button
           type="button"
           onClick={toggle}

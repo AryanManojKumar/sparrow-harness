@@ -53,6 +53,8 @@ export type InterviewResult = {
 };
 
 async function asJson<T>(res: Response, what: string): Promise<T> {
+  // A limit, or asleep: the reason is written for the person who reads it.
+  if (res.status === 429 || res.status === 503) throw await errorDetail(res, what);
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw new Error(`${what} failed (${res.status}): ${body.slice(0, 300)}`);
@@ -582,6 +584,13 @@ export async function studioTurn(
   });
   if (!res.ok) throw await errorDetail(res, "studio");
   return readEvents<StudioEvent>(res, "studio", onEvent);
+}
+
+/** The owner started writing a request: have the site's container ready by the
+ *  time they send it. A hint, so a refusal is nobody's business. */
+export async function studioRoom(projectId: string): Promise<void> {
+  // Not `call`: signed out, that would leave the page in the middle of a sentence.
+  await fetch(`${V1}/projects/${projectId}/studio/room`, { method: "POST" }).catch(() => {});
 }
 
 /** What the fast flow held back until the first version existed. Each option

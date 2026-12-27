@@ -29,6 +29,9 @@ export async function proxy(request: NextRequest) {
       ? NextResponse.next()
       : new NextResponse("Not found", { status: 404 });
   }
+  // The front door's own addresses (cloudflare/front). Reaching here means there
+  // is none, and a plain "no" is how the browser learns that nothing sleeps.
+  if (pathname.startsWith("/_sparrow/")) return new NextResponse("Not found", { status: 404 });
   if (authOff() || isPublic(pathname)) return unframed(NextResponse.next());
 
   const response = await auth0().middleware(request);
@@ -46,9 +49,10 @@ export async function proxy(request: NextRequest) {
   return unframed(response);
 }
 
-/** The landing page, its pictures, the links to the sites it shows, the tab icon. */
+/** The landing page, its pictures, the links to the sites it shows, the tab icon,
+ *  and what a visitor sees before there is a session: /start, /waking, /ready. */
 function isPublic(path: string): boolean {
-  return /^\/(welcome$|welcome\/|showcase\/|icon\.svg$)/.test(path);
+  return /^\/(welcome$|start$|waking$|ready$|welcome\/|showcase\/|icon\.svg$)/.test(path);
 }
 
 /** No other site may show the console inside itself: a page laid over it could
