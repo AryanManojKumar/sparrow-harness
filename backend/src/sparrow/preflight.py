@@ -171,14 +171,22 @@ def office(env: Mapping[str, str | None], console: Mapping[str, str | None]) -> 
     if "off" in (setting(env, "SPARROW_AUTH").lower(), setting(console, "SPARROW_AUTH").lower()):
         out.append(Missing("sign-in", "SPARROW_AUTH=off gives every visitor every project; "
                            "remove it from backend/.env and frontend/.env.local"))
-    if "localhost" in setting(console, "APP_BASE_URL"):
+    preview = (urlsplit(setting(env, "SPARROW_PREVIEW_URL")).hostname or "").lower()
+    app = (urlsplit(setting(console, "APP_BASE_URL")).hostname or "").lower()
+    # One person, over an SSH tunnel: the website answers on loopback only.
+    private = setting(env, "SPARROW_PRIVATE_TEST").lower() == "on"
+    here = app == "localhost" and (not preview or preview == "localhost")
+    if private and not here:
+        out.append(Missing("SPARROW_PRIVATE_TEST", "is for localhost only; remove the line from "
+                           "backend/.env before using a public address"))
+    if "localhost" in setting(console, "APP_BASE_URL") and not private:
         out.append(Missing("APP_BASE_URL", "still localhost; set the public https address"))
     if (setting(env, "SPARROW_BUILDER") or "agent").lower() != "agent":
         out.append(Missing("SPARROW_BUILDER", "only `agent` may build on a server; remove "
                            "the line from backend/.env"))
-    preview = (urlsplit(setting(env, "SPARROW_PREVIEW_URL")).hostname or "").lower()
-    app = (urlsplit(setting(console, "APP_BASE_URL")).hostname or "").lower()
-    if not preview or preview.endswith("localhost"):
+    if private and here:
+        pass
+    elif not preview or preview.endswith("localhost"):
         out.append(Missing("SPARROW_PREVIEW_URL", "set the https address built sites are shown "
                            "under in backend/.env, on a domain of its own"))
     elif preview.split(".")[-2:] == app.split(".")[-2:]:

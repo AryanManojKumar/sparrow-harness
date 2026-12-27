@@ -147,3 +147,16 @@ def test_with_rooms_the_office_needs_no_browser_and_no_jail(monkeypatch):
 def test_a_database_elsewhere_must_be_reached_encrypted(address, fine):
     found = [m for m in preflight.office({"DATABASE_URL": address}, {}) if m.what == "DATABASE_URL"]
     assert bool(found) != fine and "hidden" not in str(found)
+
+
+@pytest.mark.parametrize("on, app, preview, refused", [
+    ("on", "http://localhost:3000", "", set()),
+    ("", "http://localhost:3000", "", {"APP_BASE_URL", "SPARROW_PREVIEW_URL"}),
+    ("on", "https://sparrow.example", "https://sites.example.net", {"SPARROW_PRIVATE_TEST"}),
+    ("on", "http://localhost:3000", "https://sites.example.net", {"SPARROW_PRIVATE_TEST"}),
+    ("on", "http://localhost.evil.example", "", {"SPARROW_PRIVATE_TEST", "SPARROW_PREVIEW_URL"}),
+])
+def test_a_private_test_may_use_localhost_and_nothing_else(on, app, preview, refused):
+    env = {**ENV, "SPARROW_PRIVATE_TEST": on, "SPARROW_PREVIEW_URL": preview}
+    found = preflight.office(env, {**WEB, "APP_BASE_URL": app})
+    assert {m.what for m in found if m.required} == refused

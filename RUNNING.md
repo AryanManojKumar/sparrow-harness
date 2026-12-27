@@ -768,6 +768,11 @@ These are estimates; check the first week's bill.
 5. Build one site. While it builds the portal shows one container app in `sparrow-rooms`; about five
    minutes after the last use it is gone.
 
+**Without a domain yet**, for you alone: skip steps 3 and 4, set `SPARROW_PRIVATE_TEST=on` in
+`backend/.env`, leave `SPARROW_PREVIEW_URL` empty and `APP_BASE_URL=http://localhost:3000`, and open
+the site through `ssh -L 3000:127.0.0.1:3000 azureuser@<server>` at `http://localhost:3000`. Nothing
+puts the server to sleep then: `az vm deallocate` when you stop.
+
 **Who may do what.** The office's identity may make and delete container apps in `sparrow-rooms` and
 switch its own machine off. The front door's may start and stop that machine and delete container
 apps. The image login can read one image. A room has no identity and no key, and answers only the
