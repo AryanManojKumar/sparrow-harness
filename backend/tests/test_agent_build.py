@@ -138,7 +138,7 @@ class FakeWorkshop:
         yield {"kind": "tool", "tool": "write", "target": "src/app/page.tsx", "detail": "9 lines"}
         yield FakeWorkshop.endings.pop(0)
 
-    def pull(self, pid):
+    def pull(self, pid, into):
         import tarfile
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
@@ -146,7 +146,7 @@ class FakeWorkshop:
             info = tarfile.TarInfo("src/app/page.tsx")
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
-        return buf.getvalue()
+        into.write(buf.getvalue())
 
     def links(self, pid):
         return FakeWorkshop.links_found.pop(0) if FakeWorkshop.links_found else []

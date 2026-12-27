@@ -18,6 +18,8 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
+from sparrow.browser import launch
+
 BREAKPOINTS: dict[str, tuple[int, int]] = {
     "desktop": (1440, 900),
     "tablet": (834, 1112),
@@ -184,7 +186,7 @@ def thumbnail(export: Path, dest: Path, width: int = 1440,
     dest.parent.mkdir(parents=True, exist_ok=True)
     with serve(export, port=port) as url:
         with sync_playwright() as pw:
-            browser = pw.chromium.launch()
+            browser = launch(pw)
             page = browser.new_page(
                 viewport={"width": width, "height": height},
                 device_scale_factor=scale,
@@ -212,7 +214,7 @@ def capture(
     shots: list[Shot] = []
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = launch(pw)
         for name in names:
             w, h = BREAKPOINTS[name]
             page = browser.new_page(
@@ -550,7 +552,7 @@ def inspect_page(
     reports: dict[str, PageReport] = {}
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = launch(pw)
         for name in breakpoints or ["desktop", "mobile"]:
             w, h = BREAKPOINTS[name]
             page = browser.new_page(

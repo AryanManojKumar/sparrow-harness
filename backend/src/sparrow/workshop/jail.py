@@ -33,6 +33,8 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
+from sparrow.workshop import room
+
 # /etc entries the toolchain needs. `-try` because not every distro has all of
 # them, and a missing optional file must not stop the jail from starting.
 _ETC = ("resolv.conf", "hosts", "passwd", "group", "nsswitch.conf",
@@ -52,6 +54,15 @@ class JailMounts:
 
 def jail_argv(m: JailMounts, command: list[str], env: dict[str, str]) -> list[str]:
     """The argv that runs `command` jailed. Pure, so it can be tested and read."""
+    base_env = {
+        "PATH": f"{m.node}/bin:/usr/bin",
+        "HOME": str(m.home),
+        "LANG": "C.UTF-8",
+        "NEXT_TELEMETRY_DISABLED": "1",
+    }
+    if room.name():
+        return room.limited_user(command, {**base_env, "PATH": f"{m.node}/bin:/usr/bin:/bin", **env},
+                                 m.workspace)
     a = ["bwrap",
          "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
          "--ro-bind", "/usr", "/usr",
@@ -69,12 +80,6 @@ def jail_argv(m: JailMounts, command: list[str], env: dict[str, str]) -> list[st
           "--ro-bind", str(m.node_modules), str(m.workspace / "node_modules")]
     for p in m.readonly_over:
         a += ["--ro-bind", str(p), str(p)]
-    base_env = {
-        "PATH": f"{m.node}/bin:/usr/bin",
-        "HOME": str(m.home),
-        "LANG": "C.UTF-8",
-        "NEXT_TELEMETRY_DISABLED": "1",
-    }
     a += ["--clearenv"]
     for k, v in {**base_env, **env}.items():
         a += ["--setenv", k, v]
@@ -98,6 +103,12 @@ def git_jail_argv(workspace: Path, git_dir: Path, exclude: Path, args: list[str]
     (shown with a nested repository's `core.fsmonitor`, on git 2.43). In here
     that program finds one project, no network and no secret.
     """
+    # Only `add` reads the workspace into the history.
+    git = ["sh", "-c", _NO_NESTED_GIT, "git"] if "add" in args else ["git"]
+    if room.name():
+        return room.limited_user([*git, *args], {
+            "PATH": "/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8",
+            "GIT_CONFIG_NOSYSTEM": "1"}, workspace, history=True)
     a = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
          "--ro-bind", "/usr", "/usr",
          "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
@@ -109,8 +120,7 @@ def git_jail_argv(workspace: Path, git_dir: Path, exclude: Path, args: list[str]
          "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/tmp",
          "--setenv", "LANG", "C.UTF-8", "--setenv", "GIT_CONFIG_NOSYSTEM", "1",
          "--chdir", str(workspace), "--"]
-    # Only `add` reads the workspace into the history.
-    return a + (["sh", "-c", _NO_NESTED_GIT, "git"] if "add" in args else ["git"]) + args
+    return a + git + args
 
 
 def launcher_script(m: JailMounts, runtime: Path, passthrough: tuple[str, ...],
@@ -123,6 +133,13 @@ def launcher_script(m: JailMounts, runtime: Path, passthrough: tuple[str, ...],
     script on disk. `limits` goes before the jail (`resources.limited_shell`).
     """
     argv = jail_argv(m, [str(runtime)], {})
+    if room.name():
+        # The agent's shell wants a sandbox of its own, which needs the same
+        # namespaces. The container is the wall, so it is told not to look for one.
+        head = " ".join(shlex.quote(x) for x in argv[:-1])
+        fwd = " ".join(f'{k}="${{{k}:?}}"' for k in ("DSH_HOME", *passthrough))
+        return (f"#!/bin/sh\nexec {head} DSH_PERMISSION_MODE=danger-full-access {fwd} "
+                f'{shlex.quote(str(runtime))} "$@"\n')
     cut = argv.index("--chdir")
     head = " ".join(shlex.quote(x) for x in argv[:cut])
     fwd = " ".join(f'--setenv {k} "${{{k}:?}}"' for k in ("DSH_HOME", *passthrough))

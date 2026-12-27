@@ -16,8 +16,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
-
 _SCROLL = """
 async () => {
   const step = window.innerHeight / 2;
@@ -1103,6 +1101,7 @@ def _extract_once(
     timeout_ms: int = 45000,
     budget_s: int = 90,
     headed: bool = False,
+    proxy: str | None = None,
 ) -> SiteExtract:
     """Extract one site, or give up inside `budget_s` and say so.
 
@@ -1117,6 +1116,11 @@ def _extract_once(
     """
     import time as _time
 
+    # Here, not above: the office imports this module and may have no browser.
+    from playwright.sync_api import sync_playwright
+
+    from sparrow.browser import launch
+
     deadline = _time.monotonic() + budget_s
 
     def left_ms(cap: int) -> int:
@@ -1128,13 +1132,16 @@ def _extract_once(
         # headless got "Access Denied" with 0 sections, headed got the real page
         # with 23 sections and a video. Not the default — headed needs a display
         # and is slower — so it is what the retry below escalates to.
-        browser = pw.chromium.launch(
-            headless=not headed,
+        browser = launch(
+            pw, proxy=proxy, headless=not headed,
             args=["--disable-blink-features=AutomationControlled"],
         )
         ctx = browser.new_context(
             viewport={"width": width, "height": height},
-            device_scale_factor=2,
+            # Models see 1568 px at most (`providers.IMAGE_EDGE`). At twice the size
+            # a picture took 4-8 s on two CPUs without a graphics card, and the 90 s
+            # ran out: sarvam.ai gave 5 of its 14 sections, and all 14 at this size.
+            device_scale_factor=1,
             user_agent=(
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/151.0.0.0 Safari/537.36"
@@ -1653,7 +1660,10 @@ def extract(url: str, out_dir: Path, **kw) -> SiteExtract:
     if r.ok or not r.error.startswith(_BLOCKED_MARK):
         return r
     kw.pop("headed", None)
-    r2 = _extract_once(url, out_dir, headed=True, **kw)
+    try:
+        r2 = _extract_once(url, out_dir, headed=True, **kw)
+    except Exception:  # noqa: BLE001 — no screen, or no full browser, on this machine
+        r2 = r
     if r2.ok and not (kw.get("shots", True) and _blank_share(r2.bands) >= 0.85):
         return r2
     if r2.ok:

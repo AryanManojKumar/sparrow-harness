@@ -18,6 +18,8 @@ from __future__ import annotations
 import colorsys
 import io
 
+from sparrow.memory import in_turn
+
 # Closer than this to a reference's brand colour is a finding. Between "the same
 # colour" (10) and "a close relative" (25), nearer the first: a related hue is a
 # category convention, an identical one is somebody's brand.
@@ -53,6 +55,7 @@ def saturated(rgb) -> bool:
     return s > 0.35 and 0.15 < l < 0.85
 
 
+@in_turn
 def page_accents(images: list[bytes], k: int = 4) -> list[tuple[str, float]]:
     """The page's most prominent saturated colours, with their share of pixels."""
     from PIL import Image

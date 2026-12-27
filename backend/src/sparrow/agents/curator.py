@@ -42,6 +42,7 @@ from sparrow import eleven, redact
 from sparrow.agents.base import Agent
 from sparrow.blackboard.schema import Asset, DesignSystem, Provenance
 from sparrow.providers import Tier
+from sparrow.memory import in_turn
 from sparrow.parse import first_object
 
 IMAGE_MODEL = eleven.IMAGE_MODEL
@@ -1044,6 +1045,7 @@ VARIANTS: dict[str, tuple[int, int]] = {
 }
 
 
+@in_turn
 def derive_variants(path: Path) -> dict[str, str]:
     """Deterministic. No model, no cost — crop to centre and resize."""
     from PIL import Image

@@ -26,7 +26,7 @@ def sent(monkeypatch):
         seen.append((request.method, request.url.raw_path.decode()))
         return httpx.Response(200, json={"checkpoint": "c", "checkpoints": []})
 
-    monkeypatch.setattr(Workshop, "_client", lambda self, timeout=60: httpx.Client(
+    monkeypatch.setattr(Workshop, "_client", lambda self, pid, timeout=60: httpx.Client(
         base_url="http://workshop", transport=httpx.MockTransport(answer)))
     monkeypatch.setenv("WORKSHOP_TOKEN", "t" * 40)
     return seen

@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import queue
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -29,7 +30,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterator
 
-from sparrow.workshop import files, look, resources, store
+from sparrow.workshop import files, look, resources, room, store
 from sparrow.workshop.config import WorkshopConfig
 from sparrow.workshop.jail import JailMounts, jail_argv, launcher_script
 
@@ -137,6 +138,23 @@ def build(cfg: WorkshopConfig, proj: store.Project) -> dict:
         return {"ok": False, "seconds": 0, "log":
                 "package.json dependencies differ from the shared install; "
                 "adding packages is not supported yet"}
+    t0 = time.time()
+    done = _next_build(cfg, proj)
+    for _ in range(FONT_TRIES):
+        if done["ok"] or not _FONT_LOST.search(done["log"]):
+            break
+        # A font that did not arrive once is remembered in .next as missing, and
+        # every later build failed on it (measured on two of six sites).
+        shutil.rmtree(proj.workspace / ".next", ignore_errors=True)
+        done = _next_build(cfg, proj)
+    return {**done, "seconds": round(time.time() - t0, 1)}
+
+
+FONT_TRIES = 2
+_FONT_LOST = re.compile(r"internal/font/google/font'|Failed to fetch `[^`]+` from Google Fonts")
+
+
+def _next_build(cfg: WorkshopConfig, proj: store.Project) -> dict:
     argv = jail_argv(mounts(cfg, proj),
                      [str(proj.workspace / "node_modules" / ".bin" / "next"), "build"], {})
     t0 = time.time()
@@ -467,6 +485,8 @@ class Studio:
                 live.harness.close()
             except Exception:
                 pass
+            if room.name():
+                resources.stop(pid)     # no jail to take its children with it
 
     def _reap(self) -> None:
         while True:

@@ -29,8 +29,9 @@ import tarfile
 from html.parser import HTMLParser
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
-from sparrow.workshop import files, resources
+from sparrow.workshop import files, resources, room
 from sparrow.workshop.jail import git_jail_argv
 
 _PID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -286,12 +287,7 @@ def import_workspace(proj: Project, archive: bytes) -> None:
     except (tarfile.TarError, OSError) as e:
         shutil.rmtree(staging, ignore_errors=True)
         raise StoreError(f"bad archive: {e}") from e
-    shutil.rmtree(proj.workspace, ignore_errors=True)
-    staging.rename(proj.workspace)
-    # The mount point for the shared node_modules. Empty on disk; the jail
-    # binds the real one over it.
-    (proj.workspace / "node_modules").mkdir(exist_ok=True)
-    proj.home.mkdir(exist_ok=True)
+    _settle_in(proj, staging)
     # A new workspace is a new build, and the agent's conversation was about the
     # old one. Measured on the voiceowl resume of 2026-12-10: the resumed agent
     # read its own "the workspace is unavailable" turns, answered "the workspace
@@ -307,12 +303,120 @@ def import_workspace(proj: Project, archive: bytes) -> None:
     _write_exclude(proj)
     if not proj.git_dir.is_dir():
         proj.git_dir.mkdir()         # the jail binds it, so it has to be there
+        room.lock_history(proj.git_dir)
         try:
             _git(proj, "init", "-q")
         except StoreError:
             shutil.rmtree(proj.git_dir, ignore_errors=True)
             raise
     checkpoint(proj, IMPORTED)
+
+
+def _settle_in(proj: Project, staging: Path) -> None:
+    """Make `staging` the project's workspace, with what a build needs in place."""
+    if room.name():
+        room.give(staging)
+        room.place_libraries(proj.dir.parent, staging, proj.workspace)
+    shutil.rmtree(proj.workspace, ignore_errors=True)
+    staging.rename(proj.workspace)
+    # The mount point for the shared node_modules. Empty on disk; the jail
+    # binds the real one over it.
+    (proj.workspace / "node_modules").mkdir(exist_ok=True)
+    proj.home.mkdir(exist_ok=True)
+    room.give(proj.home)
+
+
+# ── the whole project in one file ───────────────────────────────────────────
+# What outlives a room: the site, its built export, its history and the notes of
+# earlier turns. Not the agent's own files, which it makes again.
+
+SAVED = ("checkpoints.git", "checkpoints.exclude", "turns.jsonl")
+_NOT_SAVED = ("node_modules", ".next", ".git")
+MAX_SAVED = 1_500_000_000
+
+
+def save_to(proj: Project, out: BinaryIO) -> None:
+    """Write the project to `out` as a gzipped tar."""
+    total = 0
+    # Level 1: most of it is pictures, which do not get smaller.
+    with tarfile.open(fileobj=out, mode="w:gz", compresslevel=1) as tar:
+        for top in ("workspace", *SAVED):
+            base = proj.dir / top
+            if base.is_symlink() or not base.exists():
+                continue
+            if base.is_file():
+                tar.add(base, arcname=top, recursive=False)
+                continue
+            for folder, dirs, names in os.walk(base):
+                at = Path(folder).relative_to(proj.dir)
+                if top == "workspace" and at == Path(top):
+                    dirs[:] = [d for d in dirs if d not in _NOT_SAVED]
+                    names = [n for n in names if n not in _NOT_SAVED]
+                for name in sorted(dirs) + sorted(names):
+                    rel = (at / name).as_posix()
+                    try:
+                        info = tar.gettarinfo(str(proj.dir / rel), arcname=rel)
+                        if info is None:
+                            continue
+                        if info.issym() or info.isdir():
+                            tar.addfile(info)
+                            continue
+                        with files.open_file(proj.dir, rel) as f:
+                            info = tar.gettarinfo(arcname=rel, fileobj=f)
+                            total += info.size
+                            if total > MAX_SAVED:
+                                raise StoreError("the project is too large to save")
+                            # Two names for one file would become a link in the tar.
+                            info.type, info.linkname = tarfile.REGTYPE, ""
+                            tar.addfile(info, f)
+                    except FileNotFoundError:
+                        continue
+
+
+def _saved_member(m: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
+    top, _, rest = m.name.partition("/")
+    if top not in ("workspace", *SAVED) or rest.split("/")[0] in _NOT_SAVED and top == "workspace":
+        return None
+    if m.issym() and top != "workspace":
+        return None
+    try:
+        return tarfile.data_filter(m, dest)
+    except tarfile.LinkOutsideDestinationError:
+        return None                 # the agent's own link; nothing of the site
+    except tarfile.AbsoluteLinkError:
+        return None
+
+
+def bring_back(proj: Project, saved: BinaryIO) -> None:
+    """Put a saved project back, in place of whatever is there."""
+    staging = proj.dir.parent / f"{proj.pid}.incoming"
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True)
+    try:
+        with tarfile.open(fileobj=saved, mode="r:gz") as tar:
+            total = 0
+            for m in tar:
+                total += m.size
+                if total > MAX_SAVED:
+                    raise StoreError("the project is too large")
+                tar.extract(m, staging, filter=_saved_member)
+        if not (staging / "workspace").is_dir() or not (staging / "checkpoints.git").is_dir():
+            raise StoreError("not a saved project")
+        proj.dir.mkdir(parents=True, exist_ok=True)
+        _settle_in(proj, staging / "workspace")
+        for name in SAVED:
+            old, new = proj.dir / name, staging / name
+            if old.is_dir():
+                shutil.rmtree(old)
+            else:
+                old.unlink(missing_ok=True)
+            if new.exists():
+                new.rename(old)
+        room.lock_history(proj.git_dir)
+    except (tarfile.TarError, OSError, EOFError) as e:
+        raise StoreError(f"bad archive: {e}") from e
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def since_import(proj: Project, limit: int = 5) -> list[str]:

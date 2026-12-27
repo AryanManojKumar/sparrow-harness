@@ -18,6 +18,8 @@ import stat
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
+from sparrow.workshop import room
+
 # Always true on the servers. Windows has neither, runs no jail, and only ever
 # gets here in tests and in the office's own link check.
 _BY_FOLDER = os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
@@ -56,6 +58,8 @@ def _open(root: Path, rel: str, flags: int, folders: bool = False,
             if folders:
                 try:
                     os.mkdir(part, 0o755, dir_fd=fd)
+                    if room.name():     # made by root, for the agent to use
+                        os.chown(part, room.UID, room.UID, dir_fd=fd, follow_symlinks=False)
                 except FileExistsError:
                     pass
             inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
@@ -131,5 +135,11 @@ def write(root: Path, rel: str, data: bytes, new: bool = False) -> None:
     flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if new else 0)
     fd = _open(root, rel, flags, folders=True, drop_link=not new)
     with _regular(fd, "wb", rel) as f:
+        if room.name():
+            # Root writes here, so a second name for a file of the workshop's
+            # own must not pass for a file of the site.
+            if os.fstat(fd).st_nlink > 1:
+                raise OSError(f"a second name of another file: {rel!r}")
+            os.fchown(fd, room.UID, room.UID)
         f.truncate(0)
         f.write(data)

@@ -402,7 +402,8 @@ def cmd_scout(args) -> int:
     from sparrow.providers import Tier, get_provider
     from sparrow.rank import (Candidate, RANKABLE, commonality, pick_primary,
                               rank_section, register_report, to_design_brief)
-    from sparrow.scout import classify, extract
+    from sparrow.reader import read
+    from sparrow.scout import classify
 
     bb = Blackboard.model_validate_json(Path(args.blackboard).read_text())
     if bb.brief is None:
@@ -418,7 +419,7 @@ def cmd_scout(args) -> int:
 
     for url in args.urls:
         site = url.split("//")[-1].split("/")[0]
-        r = extract(url, out_dir, shots=args.shots)
+        r = read(url, out_dir, shots=args.shots, pid=bb.project_id)
         if not r.ok:
             print(f"  {site:26} could not be read — {r.error[:50]}", file=sys.stderr)
             continue

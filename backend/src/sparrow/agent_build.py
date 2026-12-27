@@ -42,6 +42,7 @@ from pathlib import Path
 
 from sparrow import auth
 from sparrow.blackboard.schema import Blackboard
+from sparrow.memory import in_turn
 from sparrow.orchestrator import Event, GateRequest, Halt, Run, Stage
 
 MARK = "agent-build.json"
@@ -450,6 +451,7 @@ def collect_assets(run: Run) -> Iterator[Event]:
 SWAPPED = """The real images are now in place of the placeholders you built with — same paths, same sizes.{missing} Look at the page with them in and fix anything they made wrong: contrast with text over them, crops that cut the important part, framing."""
 
 
+@in_turn
 def _still_stand_in(f: Path) -> bool:
     """A stand-in is one flat colour; a made image never is."""
     from PIL import Image
@@ -691,14 +693,15 @@ def mark_followups(run: Run, answered: list[str]) -> None:
 # ── verify ──────────────────────────────────────────────────────────────────
 
 def _pull(run: Run, into: Path) -> Path:
-    import io
     import tarfile
 
     from sparrow.workshop.client import Workshop
 
-    data = Workshop().pull(run.project_id)
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
-        tar.extractall(into, filter="data")
+    with tempfile.TemporaryFile() as f:
+        Workshop().pull(run.project_id, f)
+        f.seek(0)
+        with tarfile.open(fileobj=f, mode="r:gz") as tar:
+            tar.extractall(into, filter="data")
     return into
 
 
@@ -722,18 +725,18 @@ def findings(run: Run, bb: Blackboard) -> list:
                    if (site / "public" / a.path).is_file() and a.kind.value != "logo"]
         out = guard.check_claims(site, confirmed(run, bb))
         out += guard.check_assets(site, curated)
+        if bb.design_system and bb.design_system.motion:
+            out += guard.check_motion(site, bb.design_system.motion)
     out += guard.check_links(ws.links(run.project_id))
     shots = [base64.b64decode(s["data"]) for s in ws.shots(run.project_id, "/")]
     out += guard.check_brand(brand.too_close(shots, _palettes(run)))
+    del shots
     page = ws.measure(run.project_id, "/")
     out += guard.check_crops(page.get("images", []),
                              {Path(a.path).name: (a.width, a.height) for a in bb.assets
                               if a.kind.value == "image" and a.width and a.height})
     out += guard.check_covered(page.get("covered", []))
     out += guard.check_arrival(page.get("arrival") or {}, source_motion(run)[1])
-    if bb.design_system and bb.design_system.motion:
-        with tempfile.TemporaryDirectory(prefix="sparrow-motion-") as tmp:
-            out += guard.check_motion(_pull(run, Path(tmp)), bb.design_system.motion)
     out += guard.check_type(page.get("headings", []), reference_scale(run))
     return out
 

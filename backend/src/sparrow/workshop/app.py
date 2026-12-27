@@ -16,6 +16,9 @@
     POST   /projects/{pid}/undo                 restore the previous checkpoint
     POST   /projects/{pid}/restore/{cid}        restore a named checkpoint
     GET    /projects/{pid}/preview/{path}       the built export
+    GET    /projects/{pid}/saved                the whole project in one file (rooms)
+    PUT    /projects/{pid}/saved                put it back
+    POST   /projects/{pid}/visit                open a reference site, or draw pages (rooms)
 
 Every route but /health needs `Authorization: Bearer $WORKSHOP_TOKEN`. In
 production the host firewall also admits only the office; the token is what
@@ -31,14 +34,17 @@ import json
 import mimetypes
 import os
 import sys
+import tempfile
+import threading
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Iterator
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from sparrow.workshop import files, resources, store
+from sparrow.workshop import files, resources, room, store
 from sparrow.workshop.config import WorkshopConfig
 
 
@@ -48,6 +54,14 @@ class TurnBody(BaseModel):
     look: bool = True          # screenshot and polish after the change
     fresh: bool = False        # run in a new session, not the studio conversation
     look_only: bool = False    # no edit first: build, then look and polish
+
+
+class VisitBody(BaseModel):
+    """A site to read, or pages to draw (name: HTML)."""
+    url: str = ""
+    shots: bool = True
+    html: dict[str, str] = {}
+    width: int = 900
 
 
 class _BuiltFile(FileResponse):
@@ -71,6 +85,9 @@ class _BuiltFile(FileResponse):
 def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI:
     cfg = cfg or WorkshopConfig.load()
     cfg.root.mkdir(parents=True, exist_ok=True)
+    if cfg.room:
+        room.refuse_if_unsafe()
+        threading.Thread(target=room.prepare_libraries, args=(cfg.root,), daemon=True).start()
     if cfg.require_isolation:
         # Before the first request: a workshop whose jails can reach the cloud
         # metadata service or the office's private ports must not run at all.
@@ -91,6 +108,8 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
             raise HTTPException(401, "unauthorized")
 
     def proj(pid: str) -> store.Project:
+        if cfg.room and pid != cfg.room:
+            raise HTTPException(404, "this room is another project's")
         try:
             return store.project(cfg.root, pid)
         except store.StoreError as e:
@@ -111,7 +130,7 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
     @app.get("/projects/{pid}", dependencies=guarded)
     def info(pid: str) -> dict:
         p = proj(pid)
-        return {"exists": p.exists(), "busy": studio.busy(pid),
+        return {"exists": p.exists(), "busy": studio.busy(pid) or room.visiting(),
                 "has_preview": files.is_file(p.workspace, "out/index.html")}
 
     @app.put("/projects/{pid}/workspace", dependencies=guarded)
@@ -122,7 +141,8 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
         body = await request.body()
         studio.forget(pid)          # a warm runtime would keep the old directory
         try:
-            store.import_workspace(p, body)
+            # On a thread: copying the libraries takes seconds, and /health must answer.
+            await run_in_threadpool(store.import_workspace, p, body)
         except store.StoreError as e:
             raise HTTPException(400, str(e))
         return {"ok": True, "checkpoints": store.checkpoints(p, limit=1)}
@@ -133,6 +153,58 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
             return Response(store.pack(held(pid).workspace), media_type="application/gzip")
         except store.StoreError as e:
             raise HTTPException(413, str(e))
+
+    @app.get("/projects/{pid}/saved", dependencies=guarded)
+    def get_saved(pid: str) -> StreamingResponse:
+        p = held(pid)
+        if studio.busy(pid):
+            raise HTTPException(409, "a studio turn is running")
+        f = tempfile.TemporaryFile(dir=cfg.root)
+        try:
+            store.save_to(p, f)
+        except store.StoreError as e:
+            f.close()
+            raise HTTPException(413, str(e))
+        return _sent(f, "application/gzip")
+
+    def _sent(f: BinaryIO, kind: str) -> StreamingResponse:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(0)
+
+        def parts() -> Iterator[bytes]:
+            with f:
+                while piece := f.read(1 << 20):
+                    yield piece
+
+        return StreamingResponse(parts(), media_type=kind, headers={"Content-Length": str(size)})
+
+    @app.post("/projects/{pid}/visit", dependencies=guarded)
+    def visit(pid: str, body: VisitBody) -> StreamingResponse:
+        proj(pid)                   # its site need not be here yet
+        try:
+            return _sent(room.visit(cfg.root, body.model_dump()), "application/x-tar")
+        except RuntimeError as e:
+            raise HTTPException(502, str(e))
+
+    @app.put("/projects/{pid}/saved", dependencies=guarded)
+    async def put_saved(pid: str, request: Request) -> dict:
+        p = proj(pid)
+        if studio.busy(pid):
+            raise HTTPException(409, "a studio turn is running")
+        with tempfile.TemporaryFile(dir=cfg.root) as f:
+            size = 0
+            async for piece in request.stream():
+                size += len(piece)
+                if size > store.MAX_SAVED:
+                    raise HTTPException(413, "the project is too large")
+                f.write(piece)
+            f.seek(0)
+            studio.forget(pid)
+            try:
+                await run_in_threadpool(store.bring_back, p, f)
+            except store.StoreError as e:
+                raise HTTPException(400, str(e))
+        return {"ok": True}
 
     @app.put("/projects/{pid}/dossier", dependencies=guarded)
     async def put_dossier(pid: str, request: Request) -> dict:

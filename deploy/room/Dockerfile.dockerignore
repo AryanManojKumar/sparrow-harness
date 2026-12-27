@@ -1,0 +1,11 @@
+*
+!scaffold/package.json
+!scaffold/pnpm-lock.yaml
+!scaffold/pnpm-workspace.yaml
+!backend/pyproject.toml
+!backend/uv.lock
+!backend/README.md
+!backend/src
+**/__pycache__
+**/.env*
+**/workshop.env

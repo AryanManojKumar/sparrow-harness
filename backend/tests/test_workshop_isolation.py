@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from sparrow.workshop import isolation
-from sparrow.workshop.config import METADATA, WorkshopConfig, parse_forbidden
+from sparrow.workshop.config import METADATA, PLATFORM, WorkshopConfig, parse_forbidden
 
 
 def _cfg(tmp_path: Path, **kw) -> WorkshopConfig:
@@ -47,9 +47,9 @@ class _Runner:
 
 
 def test_metadata_is_always_forbidden_and_more_can_be_added():
-    assert parse_forbidden("") == (METADATA,)
+    assert parse_forbidden("") == (METADATA, PLATFORM) == WorkshopConfig.forbidden
     assert parse_forbidden("10.0.0.2:22, 10.0.0.2:8000") == (
-        METADATA, ("10.0.0.2", 22), ("10.0.0.2", 8000))
+        METADATA, PLATFORM, ("10.0.0.2", 22), ("10.0.0.2", 8000))
 
 
 @pytest.mark.parametrize("bad", ["10.0.0.2", ":22", "host:port"])
@@ -70,7 +70,7 @@ def test_production_starts_when_everything_forbidden_is_blocked(tmp_path):
     cfg.root.mkdir()
     runner = _Runner(set())
     findings = isolation.enforce(cfg, run=runner)
-    assert [f.reachable for f in findings] == [False, False]
+    assert [f.reachable for f in findings] == [False] * 3
     assert all(a[0] == "bwrap" for a in runner.argvs), "probed from inside a jail"
 
 
@@ -96,8 +96,9 @@ def test_the_workshop_app_checks_before_it_serves(tmp_path, monkeypatch):
 @pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("bwrap")
                     or not shutil.which("node"), reason="needs Linux, bwrap and node")
 def test_a_real_probe_on_linux(tmp_path):
-    """From inside a real jail: a port that listens is reachable, one that
-    does not is not."""
+    """From inside a real jail: a port that listens is reachable. One of this
+    machine's own that is only closed for now is not blocked either: on one
+    server the office may start after the workshop. Elsewhere, refused is blocked."""
     node_prefix = Path(shutil.which("node")).resolve().parent.parent
     deps = tmp_path / "deps"
     (deps / "node_modules").mkdir(parents=True)
@@ -114,4 +115,5 @@ def test_a_real_probe_on_linux(tmp_path):
         assert isolation.probe(cfg, "127.0.0.1", port) is True
     finally:
         srv.close()
-    assert isolation.probe(cfg, "127.0.0.1", port) is False
+    assert isolation.probe(cfg, "127.0.0.1", port) is True
+    assert isolation.probe(cfg, "127.0.0.2", port) is False

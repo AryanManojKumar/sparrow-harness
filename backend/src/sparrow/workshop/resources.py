@@ -32,6 +32,8 @@ from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
+from sparrow.workshop import room
+
 MEMORY_MB = 3000
 TASKS = 1000
 # The largest project so far is 0.5 GB, its history and the agent's files included.
@@ -76,7 +78,7 @@ def _scope(pid: str, unit: str) -> list[str]:
 def available() -> bool:
     """Whether this machine holds a jail to its limits. Asked by starting one
     and reading what the kernel was told about the cgroup above it."""
-    if sys.platform != "linux":
+    if sys.platform != "linux" or room.name():
         return False
     os.environ["XDG_RUNTIME_DIR"] = _runtime_dir()
     ask = 'cat "/sys/fs/cgroup$(dirname "$(cut -d: -f3 /proc/self/cgroup)")/memory.max"'
@@ -110,6 +112,8 @@ def limited_shell(pid: str) -> str:
 
 def enforce(required: bool) -> str:
     """One line for the log; raises on a server where the limits do not work."""
+    if room.name():
+        return f"the container's own, {room.MAX_PROCESSES} processes and {DISK_MB} MB of disk"
     if available():
         return (f"each project held to {MEMORY_MB} MB of memory, {TASKS} processes "
                 f"and {DISK_MB} MB of disk")
@@ -156,6 +160,8 @@ def over_disk(folders: list[Path]) -> bool:
 
 def running() -> set[str]:
     """The projects with a jail alive now, from the kernel's own list."""
+    if room.name():
+        return {room.name()} if room.anything_running() else set()
     uid = os.getuid()
     at = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/sparrow.slice")
     return {p.name.split(":")[1] for p in at.glob("*.slice/sparrow:*:*.scope")}
@@ -163,6 +169,8 @@ def running() -> set[str]:
 
 def stop(pid: str) -> None:
     """End everything running in the project's jails."""
+    if room.name():
+        return room.stop_all()
     subprocess.run(["systemctl", "--user", "kill", "--signal=SIGKILL", f"sparrow:{pid}:*.scope"],
                    capture_output=True, timeout=20)
 
@@ -182,5 +190,5 @@ def watch(folders: Callable[[str], list[Path]], on_full: Callable[[str], None]) 
                 except Exception as e:  # noqa: BLE001 — one project must not end the watch
                     print(f"workshop: could not check the disk use of {pid}: {e}", flush=True)
 
-    if available():
+    if available() or room.name():
         threading.Thread(target=loop, name="disk-watch", daemon=True).start()

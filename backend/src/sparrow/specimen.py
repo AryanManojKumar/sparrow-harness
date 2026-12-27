@@ -21,6 +21,8 @@ Deterministic. HTML through the Playwright already running, no model, no cost.
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -143,14 +145,31 @@ class Rendered:
     path: Path
 
 
-def render(html_by_name: dict[str, str], out_dir: Path, width: int = 900) -> list[Rendered]:
-    """HTML to PNG. One browser, one page per specimen."""
+def render(html_by_name: dict[str, str], out_dir: Path, width: int = 900,
+           pid: str = "") -> list[Rendered]:
+    """HTML to PNG. One browser, one page per specimen. With rooms on, `pid`'s
+    container draws them."""
+    from sparrow import rooms
+    if pid and rooms.on():
+        from sparrow.workshop.client import Workshop
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="sparrow-draw-") as tmp:
+            Workshop().visit(pid, {"html": html_by_name, "width": width}, Path(tmp))
+            made = [n for n in html_by_name if (Path(tmp) / f"{n}.png").is_file()]
+            for n in made:
+                shutil.copyfile(Path(tmp) / f"{n}.png", out_dir / f"{n}.png")
+        return [Rendered(n, out_dir / f"{n}.png") for n in made]
+
     from playwright.sync_api import sync_playwright
+
+    from sparrow import egress
+    from sparrow.browser import launch
 
     out_dir.mkdir(parents=True, exist_ok=True)
     made: list[Rendered] = []
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+    # A model wrote this page. It needs the web for its fonts and nothing nearer.
+    with egress.proxy() as door, sync_playwright() as pw:
+        browser = launch(pw, proxy=door)
         page = browser.new_page(viewport={"width": width, "height": 700},
                                 device_scale_factor=2)
         for name, html in html_by_name.items():
@@ -198,15 +217,19 @@ def rasterize_svg(svg: bytes, out: Path, width: int = 512) -> Path:
     """
     from playwright.sync_api import sync_playwright
 
+    from sparrow.browser import launch
+
     out.parent.mkdir(parents=True, exist_ok=True)
     body = svg.decode("utf-8", "replace")
     html = ("<html><body style=\"margin:0;background:transparent\">"
             f"<div style=\"display:inline-block;width:{width}px\">{body}</div>"
             "</body></html>")
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = launch(pw)
         page = browser.new_page(viewport={"width": width, "height": width},
-                                device_scale_factor=2)
+                                device_scale_factor=2, java_script_enabled=False)
+        # Somebody uploaded this. A mark needs nothing from anywhere.
+        page.route("**/*", lambda r: r.abort())
         page.set_content(html, wait_until="load")
         page.wait_for_timeout(150)
         page.screenshot(path=str(out), omit_background=True,

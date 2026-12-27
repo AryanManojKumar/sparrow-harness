@@ -15,14 +15,16 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import mimetypes
 import os
 import re
+import sys
 from pathlib import Path
 
 from PIL import Image
 
-from sparrow.workshop import files, store
+from sparrow.workshop import files, room, store
 
 HOST = "http://studio.invalid"
 WIDTH = 1440
@@ -187,12 +189,16 @@ def measure(export: Path, base: str, route: str = "/") -> dict:
     page and the sources are measured the same way: read at load, before any
     scrolling, for a reader who has not asked for reduced motion.
     """
+    if room.name():
+        return json.loads(room.browser_job("measure", str(export), base, route))
     from playwright.sync_api import sync_playwright
+
+    from sparrow.browser import launch
 
     from sparrow.scout import _probe_arrival
 
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = launch(p)
         try:
             page = browser.new_page(viewport={"width": WIDTH, "height": 900})
             page.route("**/*", _server(export, base))
@@ -207,10 +213,14 @@ def measure(export: Path, base: str, route: str = "/") -> dict:
 
 def still(export: Path, base: str) -> bytes:
     """The first screen of the home page as a small JPEG, for the console's card."""
+    if room.name():
+        return room.browser_job("still", str(export), base)
     from playwright.sync_api import sync_playwright
 
+    from sparrow.browser import launch
+
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = launch(p)
         try:
             page = browser.new_page(viewport={"width": WIDTH, "height": 900},
                                     reduced_motion="reduce")
@@ -226,12 +236,16 @@ def still(export: Path, base: str) -> bytes:
 
 def shoot(export: Path, base: str, routes: list[str]) -> list[dict]:
     """[{route, part, of, data}] — base64 JPEGs, top to bottom per route."""
+    if room.name():
+        return json.loads(room.browser_job("shoot", str(export), base, json.dumps(routes)))
     from playwright.sync_api import sync_playwright
+
+    from sparrow.browser import launch
 
     serve = _server(export, base)
     shots: list[dict] = []
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = launch(p)
         try:
             page = browser.new_page(viewport={"width": WIDTH, "height": 900},
                                     reduced_motion="reduce")
@@ -251,3 +265,13 @@ def shoot(export: Path, base: str, routes: list[str]) -> list[dict]:
         finally:
             browser.close()
     return shots
+
+
+if __name__ == "__main__":      # one job, as another user: `room.browser_job`
+    _job, _export, _base, *_rest = sys.argv[1:]
+    if _job == "still":
+        sys.stdout.buffer.write(still(Path(_export), _base))
+    elif _job == "measure":
+        print(json.dumps(measure(Path(_export), _base, _rest[0])))
+    else:
+        print(json.dumps(shoot(Path(_export), _base, json.loads(_rest[0]))))

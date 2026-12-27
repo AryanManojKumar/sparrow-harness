@@ -3,19 +3,32 @@
 Plain httpx against the workshop's HTTP API — the office never imports the
 agent SDK and never touches a workspace the workshop holds. Configured by
 WORKSHOP_URL and WORKSHOP_TOKEN in the office's environment.
+
+With SPARROW_ROOMS every project has a workshop of its own (`sparrow.rooms`):
+the same calls then go to that project's room, which opens when it is needed.
+What only reads a finished site is answered from the office's own copy.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
+import shutil
+import tarfile
+import tempfile
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
 from urllib.parse import quote
 
 import httpx
 
-from sparrow.workshop.store import pack
+from sparrow.workshop.store import StoreError, pack
+
+
+VISIT_MAX = 400_000_000
+_PLAIN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,200}")
 
 
 class WorkshopError(RuntimeError):
@@ -39,15 +52,54 @@ def _inside(value: str) -> str:
 
 class Workshop:
     def __init__(self, url: str | None = None, token: str | None = None) -> None:
+        self._rooms = None
+        if url is None and token is None:
+            from sparrow import rooms
+            if rooms.on():
+                self._rooms, self.url = rooms, "rooms"
+                return
         self.url = (url or os.environ.get("WORKSHOP_URL") or "http://127.0.0.1:8100").rstrip("/")
         token = token or os.environ.get("WORKSHOP_TOKEN")
         if not token:
             raise WorkshopError(503, "WORKSHOP_TOKEN is not set in the office environment")
         self._headers = {"authorization": f"Bearer {token}"}
 
-    def _client(self, timeout: float = 60) -> httpx.Client:
+    def _client(self, pid: str, timeout: float = 60) -> httpx.Client:
+        if self._rooms:
+            _inside(pid)
+            try:
+                room = self._rooms.enter(pid)
+            except self._rooms.RoomError as e:
+                raise WorkshopError(503, str(e)) from e
+            return httpx.Client(base_url=room.url, timeout=httpx.Timeout(timeout, connect=10),
+                                headers={"authorization": f"Bearer {room.token}"})
         return httpx.Client(base_url=self.url, headers=self._headers,
                             timeout=httpx.Timeout(timeout, connect=10))
+
+    def _empty(self, pid: str) -> bool:
+        """Rooms, and none is open yet for this project: its saved copy is the site."""
+        if self._rooms is None:
+            return False
+        try:
+            room = self._rooms.current(pid)
+            return room is None or not room.url
+        except StoreError as e:
+            raise WorkshopError(404, str(e)) from e
+
+    @contextlib.contextmanager
+    def _changing(self, pid: str, keep: bool = True) -> Iterator[None]:
+        """Around anything that changes the site: a room's disk goes when it does,
+        so the project is fetched and kept straight after (`keep`), or soon."""
+        self._empty(pid)            # refuses what is not a project id
+        if self._rooms:
+            self._rooms.changed(pid)
+        try:
+            yield
+        finally:
+            if self._rooms:
+                self._rooms.changed(pid)
+                if keep:
+                    self._rooms.save(pid)
 
     @staticmethod
     def _check(r: httpx.Response) -> httpx.Response:
@@ -60,11 +112,14 @@ class Workshop:
         return r
 
     def info(self, pid: str) -> dict:
-        with self._client() as c:
+        if self._empty(pid):
+            return {"exists": self._rooms.saved(pid), "busy": False,
+                    "has_preview": bool(self._rooms.kept_pages(pid))}
+        with self._client(pid) as c:
             return self._check(c.get(f"/projects/{_inside(pid)}")).json()
 
     def push(self, pid: str, workspace: Path) -> dict:
-        with self._client(300) as c:
+        with self._changing(pid), self._client(pid, 300) as c:
             return self._check(c.put(f"/projects/{_inside(pid)}/workspace", content=pack(workspace),
                                      headers={"content-type": "application/gzip"})).json()
 
@@ -81,7 +136,7 @@ class Workshop:
         return True
 
     def put_dossier(self, pid: str, text: str) -> dict:
-        with self._client() as c:
+        with self._client(pid) as c:
             return self._check(c.put(f"/projects/{_inside(pid)}/dossier", content=text.encode(),
                                      headers={"content-type": "text/markdown"})).json()
 
@@ -95,67 +150,112 @@ class Workshop:
         rejects ("FFmpegDemuxer: data source error"): generated videos never
         played in the preview, and every one re-sent the whole file.
         """
-        with self._client() as c:
+        if self._empty(pid):
+            _inside(path)
+            return self._rooms.kept_file(pid, path, range_)
+        with self._client(pid) as c:
             return c.get(f"/projects/{_inside(pid)}/preview/{_inside(path)}",
                          headers={"Range": range_} if range_ else None)
 
-    def pull(self, pid: str) -> bytes:
-        with self._client(300) as c:
-            return self._check(c.get(f"/projects/{_inside(pid)}/workspace")).content
+    def visit(self, pid: str, ask: dict, dest: Path) -> None:
+        """Have the project's room open a page from outside (`room.visit`), and
+        put what it made in `dest`. A room is not trusted: files only, by a plain
+        name, and no more than `VISIT_MAX` of them together."""
+        with self._client(pid, 800) as c, tempfile.TemporaryFile() as f:
+            with c.stream("POST", f"/projects/{_inside(pid)}/visit", json=ask) as r:
+                if r.status_code >= 400:
+                    r.read()
+                    self._check(r)
+                for piece in r.iter_bytes(1 << 20):
+                    if f.tell() + len(piece) > VISIT_MAX:
+                        raise WorkshopError(502, "the pictures of this page are too large")
+                    f.write(piece)
+            f.seek(0)
+            try:
+                with tarfile.open(fileobj=f, mode="r:") as tar:
+                    for m in tar:
+                        if m.isreg() and _PLAIN.fullmatch(m.name):
+                            with (dest / m.name).open("wb") as out:
+                                shutil.copyfileobj(tar.extractfile(m), out)
+            except (tarfile.TarError, OSError) as e:
+                raise WorkshopError(502, f"the room answered with something else: {e}") from e
+
+    def pull(self, pid: str, into: BinaryIO) -> None:
+        """The site as a gzipped tar, written to `into`."""
+        with self._client(pid, 300) as c:
+            with c.stream("GET", f"/projects/{_inside(pid)}/workspace") as r:
+                if r.status_code >= 400:
+                    r.read()
+                    self._check(r)
+                for piece in r.iter_bytes(1 << 20):
+                    into.write(piece)
 
     def build(self, pid: str) -> dict:
-        with self._client(400) as c:
+        with self._changing(pid), self._client(pid, 400) as c:
             return self._check(c.post(f"/projects/{_inside(pid)}/build")).json()
 
     def put_asset(self, pid: str, name: str, data: bytes, replace: bool = False) -> dict:
-        with self._client(120) as c:
+        with self._changing(pid, keep=False), self._client(pid, 120) as c:
             return self._check(c.put(f"/projects/{_inside(pid)}/assets/{_inside(name)}", content=data,
                                      params={"replace": "true"} if replace else None,
                                      headers={"content-type": "application/octet-stream"})).json()
 
     def pages(self, pid: str) -> list[str]:
-        with self._client() as c:
+        if self._empty(pid):
+            return self._rooms.kept_pages(pid)
+        with self._client(pid) as c:
             return self._check(c.get(f"/projects/{_inside(pid)}/pages")).json()
 
     def links(self, pid: str) -> list[dict]:
-        with self._client() as c:
+        if self._empty(pid):
+            return self._rooms.kept_links(pid)
+        with self._client(pid) as c:
             return self._check(c.get(f"/projects/{_inside(pid)}/links")).json()
 
     def shots(self, pid: str, route: str = "/") -> list[dict]:
-        with self._client(120) as c:
+        with self._client(pid, 120) as c:
             return self._check(c.get(f"/projects/{_inside(pid)}/shots", params={"route": route})).json()
 
     def still(self, pid: str) -> bytes:
-        with self._client(120) as c:
+        if self._empty(pid):            # a picture for a card is not worth a room
+            picture = self._rooms.kept_still(pid)
+            if picture is None:
+                raise WorkshopError(404, "no picture of this site was kept")
+            return picture
+        with self._client(pid, 120) as c:
             return self._check(c.get(f"/projects/{_inside(pid)}/still")).content
 
     def measure(self, pid: str, route: str = "/") -> dict:
-        with self._client(180) as c:
+        with self._client(pid, 180) as c:
             return self._check(c.get(f"/projects/{_inside(pid)}/measure",
                                      params={"route": route})).json()
 
     def cancel(self, pid: str) -> bool:
         """Stop the project's running turn; True if one was running."""
-        with self._client() as c:
+        if self._empty(pid):
+            return False
+        with self._client(pid) as c:
             return bool(self._check(c.post(f"/projects/{_inside(pid)}/cancel")).json().get("stopped"))
 
     def checkpoints(self, pid: str) -> list[dict]:
-        with self._client() as c:
+        if self._empty(pid):
+            return self._rooms.about(pid).get("checkpoints", [])
+        with self._client(pid) as c:
             return self._check(c.get(f"/projects/{_inside(pid)}/checkpoints")).json()
 
     def undo(self, pid: str) -> dict:
-        with self._client() as c:
+        with self._changing(pid), self._client(pid) as c:
             return self._check(c.post(f"/projects/{_inside(pid)}/undo")).json()
 
     def restore(self, pid: str, cid: str) -> dict:
-        with self._client() as c:
+        with self._changing(pid), self._client(pid) as c:
             return self._check(c.post(f"/projects/{_inside(pid)}/restore/{_inside(cid)}")).json()
 
     def turn(self, pid: str, message: str, llm_token: str,
              look: bool = True, fresh: bool = False,
              look_only: bool = False) -> Iterator[dict]:
         """Stream one studio turn's events."""
-        with self._client(None) as c:
+        with self._changing(pid), self._client(pid, None) as c:
             with c.stream("POST", f"/projects/{_inside(pid)}/turns",
                           json={"message": message, "llm_token": llm_token,
                                 "look": look, "fresh": fresh,

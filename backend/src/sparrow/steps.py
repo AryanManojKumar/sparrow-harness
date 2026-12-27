@@ -22,6 +22,7 @@ from pathlib import Path
 from sparrow.blackboard.schema import (GROUND_PAGE, AssetKind, Blackboard, BuildStatus,
                                        Section)
 from sparrow.blackboard.store import Rejected, Store
+from sparrow.memory import in_turn
 from sparrow.orchestrator import Event, GateRequest, Halt, Run, Stage
 
 # The footer only. `nav` came OFF this list once the logo had a real path
@@ -349,7 +350,8 @@ def step_sources(run: Run, urls: list[str]) -> Iterator[Event]:
     from sparrow.rank import (RANKABLE, Candidate, commonality, pick_primary,
                              primary_order,
                               rank_section, to_design_brief)
-    from sparrow.scout import classify, extract
+    from sparrow.reader import read
+    from sparrow.scout import classify
 
     bb = _bb(run)
     provider = get_provider()
@@ -372,13 +374,13 @@ def step_sources(run: Run, urls: list[str]) -> Iterator[Event]:
         if r is not None:
             types = classify(provider, r.bands)
             return r, types
-        r = extract(url, out_dir, shots=True)
+        r = read(url, out_dir, shots=True, pid=run.project_id)
         # One more attempt for a read that failed for a reason that can pass: a
         # timeout, a page that had not finished rendering. attio.com read on
         # one day and failed on the next. A wall `extract` already retried in a
         # headed browser is not tried a third time.
         if (not r.ok or len(r.bands) < 4) and not r.error.startswith("blocked before"):
-            r = extract(url, out_dir, shots=True)
+            r = read(url, out_dir, shots=True, pid=run.project_id)
         types = classify(provider, r.bands) if r.ok and len(r.bands) >= 4 else []
         source_cache.save(url, out_dir, r)
         return r, types
@@ -836,7 +838,7 @@ def step_design(run: Run, alternatives: int = 3) -> Iterator[Event]:
     pals = {s: r.palette for s, r in _source_palettes(run).items()}
     if pals:
         html["sources"] = sources_html(pals)
-    for r in render(html, run.dir / "specimens"):
+    for r in render(html, run.dir / "specimens", pid=run.project_id):
         yield Event(Stage.DESIGN, "progress", f"specimen: {r.name}")
 
     if fast(run):
@@ -1987,6 +1989,7 @@ def _skeleton(html: str | None, cap: int = 2200) -> str:
     return h if len(h) <= cap else h[:cap] + " …"
 
 
+@in_turn
 def _page_sheet(run: Run, columns: int = 3) -> str | None:
     """The winning page as one contact sheet: its bands tiled into columns.
 
@@ -3196,6 +3199,7 @@ def _video_size(path: Path) -> tuple[int, int]:
         return 0, 0
 
 
+@in_turn
 def _write_png(data: bytes, path: Path, Image) -> None:
     """Normalise whatever the user uploaded to the PNG the workspace expects.
 

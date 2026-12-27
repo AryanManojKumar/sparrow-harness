@@ -49,10 +49,12 @@ class WorkshopConfig:
     # unreachable from INSIDE a jail (`isolation.py`). Off by default, so a
     # laptop with no firewall still runs; the server's unit file turns it on.
     require_isolation: bool = False
+    # The one project this workshop serves, when it is a container (`room.py`).
+    room: str = ""
     # host:port pairs the agent must never reach. The instance metadata
     # service is always included: on any cloud it describes the machine and,
     # given an identity, hands out credentials for the cloud account.
-    forbidden: tuple[tuple[str, int], ...] = (("169.254.169.254", 80),)
+    forbidden: tuple[tuple[str, int], ...] = (("169.254.169.254", 80), ("168.63.129.16", 80))
 
     @property
     def assets_url(self) -> str:
@@ -85,16 +87,19 @@ class WorkshopConfig:
             require_isolation=(env.get("WORKSHOP_REQUIRE_ISOLATION") or "").strip().lower()
             in {"1", "true", "on", "yes"},
             forbidden=parse_forbidden(env.get("WORKSHOP_FORBIDDEN") or ""),
+            room=(os.environ.get("WORKSHOP_ROOM") or "").strip(),
         )
 
 
 METADATA = ("169.254.169.254", 80)
+# Azure's: the settings of the machine, on an address that looks public.
+PLATFORM = ("168.63.129.16", 80)
 
 
 def parse_forbidden(spec: str) -> tuple[tuple[str, int], ...]:
     """`WORKSHOP_FORBIDDEN=10.0.0.2:22,10.0.0.2:8000` — the office's other ports,
     say — on top of the metadata service, which is always forbidden."""
-    out = [METADATA]
+    out = [METADATA, PLATFORM]
     for item in (s.strip() for s in spec.split(",")):
         if not item:
             continue

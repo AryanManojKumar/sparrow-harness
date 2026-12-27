@@ -26,14 +26,17 @@ from pathlib import Path
 from sparrow.workshop.config import WorkshopConfig
 from sparrow.workshop.jail import JailMounts, jail_argv
 
-# Exit 0 only if a TCP connection is established. Refused, unreachable and
-# timed out all mean "blocked" — which is the point.
+# Exit 0 only if a TCP connection is established. Unreachable and timed out mean
+# "blocked", and so does refused — except on this machine's own addresses, where
+# it means the firewall let the question through and nobody was listening YET:
+# the office may simply start after the workshop.
 _PROBE = """
 const [host, port] = process.argv.slice(1);
+const own = Object.values(require('os').networkInterfaces()).flat().map(i => i.address);
 const s = require('net').connect({host, port: Number(port), timeout: 2500});
 s.on('connect', () => { s.destroy(); process.exit(0); });
 s.on('timeout', () => { s.destroy(); process.exit(2); });
-s.on('error', () => process.exit(3));
+s.on('error', e => process.exit(e.code === 'ECONNREFUSED' && own.includes(host) ? 0 : 3));
 """
 
 
