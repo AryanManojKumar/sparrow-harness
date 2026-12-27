@@ -11,9 +11,13 @@ handed on", which is only visible if you can see what the next stage received.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
+
+# Before `api` loads backend/.env: no test may write to the real database.
+os.environ["DATABASE_URL"] = ""
 
 from sparrow.blackboard.schema import Blackboard, Section
 from sparrow.fixtures.ledgerline import BRIEF, CONSTRAINTS, DESIGN_SYSTEM

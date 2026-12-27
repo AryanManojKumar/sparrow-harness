@@ -268,9 +268,12 @@ class Run:
                 tb = traceback.extract_tb(e.__traceback__)
                 where = next((f"{Path(f.filename).name}:{f.lineno} in {f.name}"
                               for f in reversed(tb) if "sparrow" in f.filename), "")
-                yield self._emit(Event(self.stage, "failed",
-                                       f"{type(e).__name__}: {e}" + (f"  ({where})" if where else ""),
-                                       {"traceback": "".join(traceback.format_tb(e.__traceback__))[-3000:]}))
+                from sparrow import limits
+                said = f"{type(e).__name__}: {e}" + (f"  ({where})" if where else "")
+                # A person can do something about that one, and nothing about the rest.
+                out = limits.is_out()
+                yield self._emit(Event(self.stage, "failed", limits.OUT_OF_AI if out else said,
+                                       {**({"error": said} if out else {}), "traceback": "".join(traceback.format_tb(e.__traceback__))[-3000:]}))
                 return
 
             self.stage = next_stage(self.stage)

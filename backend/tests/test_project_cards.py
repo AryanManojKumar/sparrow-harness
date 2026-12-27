@@ -80,6 +80,7 @@ def test_a_workshop_that_is_down_leaves_the_last_picture(client, tmp_path):
     assert client.get("/v1/projects/p1/thumb").status_code == 503
     _Workshop.down = False
     kept = client.get("/v1/projects/p1/thumb").content
+    time.sleep(0.02)            # a file's date on Linux can be a few ms behind the clock
     gateway.site_changed("p1")
     _Workshop.down = True
     r = client.get("/v1/projects/p1/thumb")

@@ -110,6 +110,14 @@ def backup_client():
     if _time.time() < _backup["rest"]:
         return None
     if _backup["client"] is None:
+        from sparrow import vault
+        if vault.url():
+            import httpx
+            from openai import OpenAI
+            _backup["client"] = OpenAI(
+                base_url=f"{vault.url()}/text", api_key="held-by-the-vault", max_retries=0,
+                http_client=httpx.Client(auth=vault.Auth(), timeout=BACKUP_TIMEOUT))
+            return _backup["client"]
         key = os.environ.get("ELEVENLABS_API_KEY") or os.environ.get("elevenlabs")
         if not key:
             return None
@@ -210,7 +218,9 @@ def fit_image(b64: str) -> tuple[str, str]:
         return "image/png", b64
     from PIL import Image
 
-    with Image.open(io.BytesIO(raw)) as im:
+    from sparrow.memory import one_picture
+
+    with one_picture, Image.open(io.BytesIO(raw)) as im:
         im = im.convert("RGB")
         im.thumbnail((IMAGE_EDGE, IMAGE_EDGE), Image.LANCZOS)
         buf = io.BytesIO()
@@ -488,9 +498,28 @@ class OpenAIProvider:
                 duration_ms=int((time.perf_counter() - t0) * 1000), images=len(images or [])))
 
         backup = backup_client() if (self.has_backup and not images) else None
-        if backup is None:
-            return completion(hedged(lambda: create(self.client), after, late), model)
-        r, route = with_backup(lambda: create(self.client), lambda: create(backup), after, late)
+        route, empty = "primary", []
+
+        def primary():
+            # Noted here: with a backup, the error that comes out is the backup's.
+            from sparrow import limits
+            try:
+                return create(self.client)
+            except Exception as e:
+                if limits.no_money(getattr(e, "status_code", 0) or 0, str(e)):
+                    empty.append(e)
+                raise
+        try:
+            if backup is None:
+                r = hedged(primary, after, late)
+            else:
+                r, route = with_backup(primary, lambda: create(backup), after, late)
+        except Exception as e:
+            from sparrow import limits
+            if empty:
+                limits.ran_out()
+                raise limits.AILimitReached() from e
+            raise
         return completion(r, f"backup:{model}" if route == "backup" else model)
 
 

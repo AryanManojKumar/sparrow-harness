@@ -139,6 +139,7 @@ class Event:
     span_id: str | None = None
     duration_ms: int | None = None
     cost: float | None = None
+    ref: str | None = None         # names one line of spending (`db`)
     data: dict[str, Any] = field(default_factory=dict)
 
     def line(self) -> str:
@@ -173,6 +174,10 @@ def emit(ev: Event, *, console: str | None = None) -> Event:
     ev.trace_id = ev.trace_id or _trace.get()
     ev.project = ev.project or _project.get()
     ev.stage = ev.stage or _stage.get()
+    if ev.cost and ev.project:
+        from sparrow import db
+        ev.ref = db.new_ref()
+        db.spent("pipeline", ev.line(), ev.project)
     line = ev.line()
     _append(LOG_DIR / "sparrow.jsonl", line)
     if ev.project:

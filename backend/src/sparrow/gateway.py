@@ -34,6 +34,7 @@ cannot be expected to know that.
 
 from __future__ import annotations
 
+import contextlib
 import asyncio
 import base64
 import hashlib
@@ -51,7 +52,7 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
-from sparrow import limits, media, telemetry
+from sparrow import db, limits, media, telemetry, vault
 from sparrow.providers import (CACHE_READ_RATE, MODELS, PRICES, Tier,
                                azure_headers)
 
@@ -145,6 +146,7 @@ class Upstream:
     base: str
     headers: dict[str, str]
     model: str
+    auth: httpx.Auth | None = None
 
 
 def upstream() -> Upstream:
@@ -218,9 +220,10 @@ def record_usage(pid: str, model: str, usage: dict, estimated: bool = False) -> 
         # are not invented from them.
         cost = 0.0
     row = {"ts": time.time(), "pid": pid, "model": model, "input": prompt,
-           "cached": cached, "output": output, "cost": round(cost, 6)}
+           "cached": cached, "output": output, "cost": round(cost, 6), "ref": db.new_ref()}
     if estimated:
         row["estimated"] = True
+    db.spent("agent", json.dumps(row))
     with _usage_lock:
         USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
         with USAGE_LOG.open("a") as f:
@@ -356,6 +359,8 @@ _state = {"azure_bad_until": 0.0, "backup_bad_until": 0.0}
 def backup_upstream(model: str) -> Upstream | None:
     if (os.environ.get("BACKUP_LLM") or "on").lower() == "off":
         return None
+    if vault.url():
+        return Upstream(f"{vault.url()}/text", {}, model, vault.Auth())
     key = os.environ.get("ELEVENLABS_API_KEY") or os.environ.get("elevenlabs")
     if not key:
         return None
@@ -402,7 +407,7 @@ async def _open(up: Upstream, payload: dict):
     req = _http().build_request(
         "POST", f"{up.base}/chat/completions", json={**payload, "model": up.model},
         headers={**up.headers, "content-type": "application/json"})
-    r = await _http().send(req, stream=True)
+    r = await _http().send(req, stream=True, auth=up.auth)
     try:
         it = r.aiter_raw()
         first = await anext(it, b"")
@@ -418,6 +423,7 @@ async def open_with_failover(primary: Upstream, backup: Upstream | None, payload
     ups = {"azure": primary, "backup": backup}
     routes = plan_routes(payload, backup is not None)
     last: Response | None = None
+    empty = False
     for i, (name, wait) in enumerate(routes):
         up = ups[name]
         t0 = time.time()
@@ -437,6 +443,7 @@ async def open_with_failover(primary: Upstream, backup: Upstream | None, payload
             await r.aclose()
             last = Response(err, status_code=r.status_code,
                             media_type=r.headers.get("content-type", "application/json"))
+            empty = empty or (name == "azure" and limits.no_money(r.status_code, err.decode(errors="ignore")))
             if not switches(r.status_code):   # a bad request: no route will do better
                 return last
             why = f"HTTP {r.status_code}"
@@ -451,6 +458,8 @@ async def open_with_failover(primary: Upstream, backup: Upstream | None, payload
         elif len(routes) > 1:
             _log(f"{name} failed ({why}); no route left")
     assert last is not None
+    if empty:
+        limits.ran_out()
     return last
 
 
@@ -528,7 +537,16 @@ async def chat_completions(request: Request) -> Response:
                              media_type=r.headers.get("content-type"))
 
 
-app = FastAPI(title="sparrow gateway", docs_url=None, redoc_url=None, openapi_url=None)
+@contextlib.asynccontextmanager
+async def _lifespan(_: FastAPI):
+    from sparrow import memory
+    memory.start()
+    db.start()
+    yield
+
+
+app = FastAPI(title="sparrow gateway", docs_url=None, redoc_url=None, openapi_url=None,
+              lifespan=_lifespan)
 app.include_router(router)
 
 

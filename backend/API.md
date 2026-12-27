@@ -33,6 +33,7 @@ Every route is a resource under `/v1`, and the HTTP method says what happens to 
     GET    /v1/projects/{id}/shots/{name}      captures
     GET    /v1/projects/{id}/thumb             the card image
     GET    /v1/projects/{id}/logs[/summary]    the project's log, and what it cost
+    POST   /v1/projects/{id}/studio/room       204; the owner is writing a request, open the container
     POST   /v1/projects/{id}/studio/turns      edit the finished site — SSE stream
     GET    /v1/projects/{id}/studio/checkpoints   the edit history
     POST   /v1/projects/{id}/studio/restores   go back to a version (`previous` = undo) -> 201
@@ -42,6 +43,7 @@ Every route is a resource under `/v1`, and the HTTP method says what happens to 
     GET    /showcase/{name}                    {url} of a site listed in SPARROW_SHOWCASE; no sign-in
     GET    /projects/{id}/preview/*            the built site, served statically (NOT /v1)
     GET    /health                             the only route that needs no token
+    POST   /v1/activity                        204; somebody is using the console, so do not sleep
 
 **A built site has an address of its own.** Project details and listing rows carry
 `preview_url`: `https://p-<key>.<preview domain>/projects/{id}/preview/`. The key is the
@@ -79,7 +81,7 @@ that does not match the schema (422) also carries the raw validation `errors` be
 | 413 | an upload over 25 MB |
 | 422 | the body or query does not match the schema |
 | 429 | a limit was reached — `Retry-After` says how many seconds until it frees up (see *Limits*) |
-| 503 | the server cannot check tokens: Auth0 is not configured, or unreachable |
+| 503 | the server cannot check tokens: Auth0 is not configured, or unreachable; or the machine is about to sleep and takes no new work |
 
 ## Limits
 
@@ -93,10 +95,12 @@ every refusal a `429` with `Retry-After` (and `RateLimit-Limit` / `-Remaining` /
 | writes (everything else not below) | signed-in user | 60 / minute |
 | runs, studio turns, follow-ups — paid agent work | signed-in user | 10 / hour, shared |
 | briefs and studio suggestions — one model call each | signed-in user | 30 / hour |
+| containers opened while a request is being written | signed-in user | 20 / day |
 | autocomplete suggestions | signed-in user | 240 / hour |
 | **runs in flight** | signed-in user | `SPARROW_MAX_PARALLEL_RUNS` (default 1). Attaching to your own run is free |
 | **LLM spend** | signed-in user | `SPARROW_DAILY_SPEND_USD` per rolling 24 h (default $15, `0` = off) |
 | **LLM spend** | everyone together | `SPARROW_TOTAL_DAILY_SPEND_USD` per rolling 24 h (default $50, `0` = off) |
+| **LLM spend** | everyone together | `SPARROW_MONTHLY_SPEND_USD` per calendar month, UTC (off unless set) |
 | **generated images / videos** | signed-in user | `SPARROW_DAILY_IMAGES` / `SPARROW_DAILY_VIDEOS` per rolling 24 h (default 40 / 4, `0` = off) |
 | **generated images / videos** | everyone together | `SPARROW_TOTAL_DAILY_IMAGES` / `SPARROW_TOTAL_DAILY_VIDEOS` per rolling 24 h (default 150 / 15, `0` = off) |
 
@@ -114,6 +118,11 @@ not count). Past an image or video limit a new brief or a new site's run is refu
 site. A studio turn is never refused for it: the agent's `generate_asset` tool says no, and
 the agent finishes the change without new imagery and tells the owner. Each run in flight
 sets aside 15 images and 2 videos of the total; the operator is alerted at 90% and 100%.
+
+Every one of these answers 429 with a `detail` written for the person: today's AI limit, this
+month's, or "busy" when the money left is only set aside for sites being built. The same goes
+for the provider's own limit: when the AI account has no credit, a run or edit ends with "The AI
+limit is reached", nothing is lost, and new work is refused for 15 minutes before it is tried again.
 
 The client IP comes from the console, which forwards it as `X-Sparrow-Client-IP` (from
 Cloudflare's `CF-Connecting-IP`, or the first `X-Forwarded-For` hop). The office believes
@@ -385,6 +394,10 @@ the same stage. It also cancels a studio agent turn in flight. 409 if nothing is
 
 The stream ends when the run hits a gate, finishes, fails or is stopped. On `awaiting`,
 call `GET /v1/projects/{id}/gate` for the question and options.
+
+**When every place is taken**, a run or an edit waits. Its stream opens at once and says so
+(for an edit, `kind: "status"`, `text: "waiting for a free place, you are next"`), and `DELETE`
+on the current run takes it out of the line.
 
 ## Gate 2 shows pictures, not prose
 

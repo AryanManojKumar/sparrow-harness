@@ -48,6 +48,7 @@ Not versioned, on purpose:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import itertools
 import json
@@ -77,7 +78,7 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from sparrow import auth, gateway, limits, media, preview_link, telemetry
+from sparrow import auth, awake, db, gateway, limits, media, preview_link, rooms, telemetry
 from sparrow.blackboard.schema import Blackboard, BuildStatus, Brief, Constraint
 from sparrow.orchestrator import Run, Stage
 from sparrow import steps
@@ -111,8 +112,12 @@ DOCS = (os.environ.get("SPARROW_DOCS", "").strip().lower() in {"1", "true", "on"
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
-    from sparrow import agent_build, preflight
+    from sparrow import agent_build, memory, preflight
     agent_build.check_builder()
+    memory.start()
+    awake.reopen()
+    rooms.look_after()
+    db.start(_carry_on)
     preflight.report_at_startup()
     yield
 
@@ -262,6 +267,11 @@ async def _http_problem(request: Request, exc: StarletteHTTPException) -> JSONRe
     return _problem(exc.status_code, str(exc.detail), getattr(exc, "headers", None))
 
 
+@app.exception_handler(limits.AILimitReached)
+async def _on_ai_limit(_: Request, exc: limits.AILimitReached) -> JSONResponse:
+    return _problem(429, str(exc), {"Retry-After": str(int(limits.OUT_FOR))})
+
+
 @app.exception_handler(RequestValidationError)
 async def _validation_problem(request: Request, exc: RequestValidationError) -> JSONResponse:
     errors = jsonable_encoder(exc.errors())
@@ -285,6 +295,10 @@ _RUNS: dict[str, Run] = {}
 _ADVANCING: set[str] = set()
 
 
+# Not CONTENT: in the step-by-step flow it ends at a gate, and the owner may take an hour.
+_USES_A_ROOM = {Stage.BRIEF, Stage.SOURCES, Stage.DESIGN, Stage.ASSETS, Stage.BUILD, Stage.VERIFY}
+
+
 class _Live:
     """One in-flight advance, driven on its own thread, fanned out to any
     number of listeners.
@@ -304,8 +318,10 @@ class _Live:
     feed as one that started it.
     """
 
-    def __init__(self, pid: str, run: Run, user: str = auth.LOCAL.sub) -> None:
+    def __init__(self, pid: str, run: Run, user: str = auth.LOCAL.sub, attempt: int = 1) -> None:
         self.pid = pid
+        self.attempt = attempt  # 2: carried on after the office was restarted
+        self.outcome = ("done", "")
         self.user = user        # who started it, for the parallel-run limit
         self.spent_at_start = _real_spend(pid)["total"]
         self.media_at_start = media.used(0.0, {pid})
@@ -372,10 +388,13 @@ class _Live:
             self.done = True
             for q in self.subs:
                 q.put(None)
+        awake.BUILDS.leave(self, *self.outcome)
+        db.project(PROJECTS / self.pid)
         # Only if this is still the project's live run: a released, stalled
         # run that wakes later must not evict the fresh one that replaced it.
         if _LIVE.get(self.pid) is self:
             limits.mark_work(PROJECTS / self.pid, "idle")
+            rooms.release(self.pid)
             _LIVE.pop(self.pid, None)
             _ADVANCING.discard(self.pid)
 
@@ -394,8 +413,25 @@ class _Live:
                       "going. It will not be stopped automatically.")
 
     def _drive(self, run: Run) -> None:
+        def waiting(ahead: int) -> None:
+            self._publish({"stage": run.stage.value, "kind": "progress",
+                           "message": "waiting for a free place to build — "
+                                      + (f"{ahead} ahead of you" if ahead else "you are next"),
+                           "cost": 0, "data": {}, "spent": self.spent_at_start})
+
         try:
+            if not awake.BUILDS.enter(self, waiting, lambda: run.stop_requested,
+                                      (self.pid, self.user, "build", self.attempt)):
+                run.stop_requested = False      # it was about this run, not the next
+                return
+            rooms.hold(self.pid)
+            stage = None
+            if run.pending is None and run.stage in _USES_A_ROOM:
+                rooms.ready(self.pid)       # opens while the first stage thinks
             for ev in run.advance():
+                if run.stage is not stage:
+                    stage = run.stage
+                    db.project(PROJECTS / self.pid)
                 self._publish({"stage": ev.stage.value, "kind": ev.kind,
                                "message": ev.message, "cost": ev.cost,
                                "data": ev.data, "spent": _real_spend(self.pid)["total"]})
@@ -406,11 +442,16 @@ class _Live:
                            "data": {}, "spent": _real_spend(self.pid)["total"]})
         finally:
             if _first_version_ready(run):
-                _mark_site(self.pid, "finished_at")
+                if _mark_site(self.pid, "finished_at"):
+                    _tell_build(self.pid, "finished")
+            elif self.outcome[0] == "stopped":
+                _tell_build(self.pid, "stopped")
             self._finish()
 
     def _publish(self, payload: dict[str, Any]) -> None:
         with self.lock:
+            if payload["kind"] in ("failed", "stopped"):
+                self.outcome = (payload["kind"], str(payload["message"]))
             self.last_event_at = time.monotonic()
             self.history.append(payload)
             for q in self.subs:
@@ -451,8 +492,17 @@ def _run_view(live: _Live) -> dict[str, Any]:
             "links": {"self": base, "events": f"{base}/events"}}
 
 
+def _boards(user: auth.User, shared: bool = False) -> list[Path]:
+    """The blackboards to look at for this person: their own, and with `shared`
+    those anybody may see. Only where to look; the caller still checks each one."""
+    known = None if user is auth.LOCAL else db.project_ids(user.sub, shared)
+    if known is None:
+        return list(PROJECTS.glob("*/blackboard.json"))
+    return [f for pid in known if (f := PROJECTS / pid / "blackboard.json").is_file()]
+
+
 def _owned_dirs(user: auth.User) -> list[Path]:
-    return [f.parent for f in PROJECTS.glob("*/blackboard.json")
+    return [f.parent for f in _boards(user)
             if auth.PID.fullmatch(f.parent.name) and auth.is_owner(user, f.parent)]
 
 
@@ -489,6 +539,15 @@ def _real_spend(pid: str) -> dict[str, float]:
 _MONEY = threading.Lock()
 
 
+def _check_open() -> None:
+    """Nothing new starts once the machine is about to be switched off."""
+    limits.check_provider()
+    if awake.closing():
+        raise HTTPException(503, "Sparrow is about to go to sleep, so nothing new can start. "
+                                 "Your work is saved. Reload the page in a few minutes.",
+                            headers={"Retry-After": "180"})
+
+
 def _check_money(user: auth.User) -> None:
     """Refuse NEW paid work past the user's daily cap or everyone's (429).
 
@@ -504,8 +563,12 @@ def _check_money(user: auth.User) -> None:
             limits.spent_since(dirs, since)
             + limits.spent_since([PROJECTS / "_api"], since, spender=user.sub)
             + limits.gateway_spent_since(gateway.USAGE_LOG, {d.name for d in dirs}, since))
-    cap = limits.total_daily_cap()
-    if cap:
+    begin, _ = limits.month()
+    for cap, since, period, check in (
+            (limits.monthly_cap(), begin, "month", limits.check_month),
+            (limits.total_daily_cap(), since, "day", limits.check_total)):
+        if not cap:
+            continue
         spent = (limits.spent_since([f.parent.parent for f in PROJECTS.glob("*/logs/run.jsonl")],
                                     since)
                  + limits.gateway_spent_since(gateway.USAGE_LOG, None, since))
@@ -513,8 +576,8 @@ def _check_money(user: auth.User) -> None:
                        for live in list(_LIVE.values()) if not live.done)
         reserved += sum(max(0.0, limits.EDIT_RESERVE - e.spent())
                         for e in list(_EDITS.values()))
-        _spend_alert(spent, reserved, cap)
-        limits.check_total(spent, reserved)
+        _spend_alert(spent, reserved, cap, period)
+        check(spent, reserved)
 
 
 # Whether each user is past a cap, for the calls too small and too frequent to
@@ -551,27 +614,32 @@ def _check_media(user: auth.User) -> None:
             made = media.used(0.0, {live.pid})
             for k in media.KINDS:
                 reserved[k] += max(0, media.RESERVE[k] - (made[k] - live.media_at_start[k]))
-    if media.over(media.used(since), media.total_limit, reserved):
+    used = media.used(since)
+    if media.over(used, media.total_limit):
         limits.refuse_total()
+    if media.over(used, media.total_limit, reserved):
+        limits.refuse_busy()
 
 
-def _spend_alert(spent: float, reserved: float, cap: float) -> None:
-    """Warn at half and nine-tenths of the total cap, and when it is reached and
-    people are being turned away: once a day each. About the total only — one
+def _spend_alert(spent: float, reserved: float, cap: float, period: str = "day") -> None:
+    """Warn at half and nine-tenths of a total cap, and when it is reached and
+    people are being turned away: once a day each, or once a month. About the total only — one
     person using their own allowance is normal, not news."""
     from sparrow import alerts
 
-    today = time.strftime("%Y-%m-%d")
-    detail = (f"${spent:.2f} of ${cap:.2f} in the last 24 hours, everyone together, plus "
-              f"${reserved:.2f} set aside for builds in progress. Images and video not included.")
+    monthly = period == "month"
+    today = time.strftime("%Y-%m" if monthly else "%Y-%m-%d", time.gmtime())
+    name = "monthly" if monthly else "daily"
+    detail = (f"${spent:.2f} of ${cap:.2f} {'this month' if monthly else 'in the last 24 hours'}, "
+              f"everyone together, plus ${reserved:.2f} set aside for builds in progress. Images and video not included.")
     if spent + reserved >= cap:
         alerts.notify(f"spend:total:full:{today}",
-                      "Daily spending cap reached: new sites and edits are being refused", detail)
+                      f"{name.capitalize()} spending cap reached: new sites and edits are being refused", detail)
         return
     for share in (0.9, 0.5):
         if spent >= share * cap:
             alerts.notify(f"spend:total:{share}:{today}",
-                          f"Spend at {round(share * 100)}% of the daily cap", detail)
+                          f"Spend at {round(share * 100)}% of the {name} cap", detail)
             return
 
 
@@ -584,15 +652,46 @@ def _site_marks(pid: str) -> dict[str, float]:
     return limits.site_marks(PROJECTS / pid)
 
 
-def _mark_site(pid: str, what: str, again: bool = False) -> None:
+def _mark_site(pid: str, what: str, again: bool = False) -> bool:
+    """True when this is the first time."""
     marks = _site_marks(pid)
     if what in marks and not again:
-        return
+        return False
     try:
         (PROJECTS / pid / limits.MARKS_FILE).write_text(
             json.dumps({**marks, what: time.time()}), encoding="utf-8")
     except OSError:
-        pass    # worst case the caps apply to it again; the run itself is unaffected
+        return False    # worst case the caps apply to it again; the run itself is unaffected
+    return what not in marks
+
+
+def _tell_build(pid: str, what: str) -> None:
+    """Every site, on Discord: when it is started, when its first version is
+    ready, when its owner stops it. (A failure is an alert of its own, from
+    `telemetry`.) Never in the way of the build."""
+    from sparrow import alerts
+    try:
+        midnight = time.time() - (time.time() + 19800) % 86400      # in India
+        marks = [limits.site_marks(f.parent) for f in PROJECTS.glob(f"*/{limits.MARKS_FILE}")]
+        mark = "finished_at" if what == "finished" else "started_at"
+        times = [m[mark] for m in marks if isinstance(m.get(mark), (int, float))]
+        lines = []
+        if what != "started":
+            began = _site_marks(pid).get("started_at")
+            if began:
+                lines.append(f"{(time.time() - began) / 60:.0f} min after it was started, "
+                             "its owner's answers included")
+            made = media.used(0.0, {pid})
+            lines.append(f"${_real_spend(pid)['total']:.2f} of AI, {made['image']} image(s), "
+                         f"{made['video']} video(s)")
+        if what != "stopped":
+            lines.append(f"{what} today: {sum(t >= midnight for t in times)}, in all: {len(times)}")
+        now = sum(not l.done and l.pid != pid for l in list(_LIVE.values())) + (what == "started")
+        lines.append(f"being built now: {now}")
+        icon = {"started": "🏗️", "finished": "✅", "stopped": "⏹️"}[what]
+        alerts.deliver(alerts.format_alert(f"Build {what}: {pid}", "\n".join(lines), icon=icon))
+    except Exception as e:  # noqa: BLE001 — a message is not worth a build
+        print(f"build message: {type(e).__name__}: {e}", flush=True)
 
 
 def _first_version_ready(run: Run) -> bool:
@@ -642,9 +741,29 @@ def _sse_response(body) -> StreamingResponse:
                                       "X-Accel-Buffering": "no"})
 
 
-def _sse(live: _Live):
-    """Replay, then tail. Blocking waits are bounded so a listener that went
-    away is noticed at the next keepalive rather than never."""
+async def _tail(q: queue.Queue):
+    """What arrives in `q` until None, as events. Never waits on a thread: the
+    office has 40 for every request there is, and one listener each held them
+    all, so the fortieth open tab stopped the whole console."""
+    quiet = 0.0
+    while True:
+        try:
+            payload = q.get_nowait()
+        except queue.Empty:
+            await asyncio.sleep(0.2)
+            quiet += 0.2
+            if quiet >= 15:         # and a listener that went away is noticed here
+                quiet = 0.0
+                yield ": keepalive\n\n"
+            continue
+        if payload is None:
+            return
+        quiet = 0.0
+        yield f"data: {json.dumps(payload)}\n\n"
+
+
+async def _sse(live: _Live):
+    """Replay, then tail."""
     history, q = live.subscribe()
     try:
         for payload in history:
@@ -652,15 +771,8 @@ def _sse(live: _Live):
         if q is None:
             yield "event: end\ndata: {}\n\n"
             return
-        while True:
-            try:
-                payload = q.get(timeout=15)
-            except queue.Empty:
-                yield ": keepalive\n\n"
-                continue
-            if payload is None:
-                break
-            yield f"data: {json.dumps(payload)}\n\n"
+        async for piece in _tail(q):
+            yield piece
         yield "event: end\ndata: {}\n\n"
     finally:
         if q is not None:
@@ -874,6 +986,9 @@ async def log_requests(request, call_next):
         # so a stolen session shows up in the log as requests under one user
         # id that the owner does not recognise, and can be revoked.
         user = getattr(request.state, "user", None)
+        if (user is not None and request.method not in ("GET", "HEAD")
+                and not request.url.path.endswith("/client-errors")):
+            awake.touch()
         telemetry.log_http(
             request.method, request.url.path, response.status_code,
             int((_t.perf_counter() - t0) * 1000),
@@ -944,6 +1059,7 @@ def interview(body: InterviewRequest, user: auth.User = Depends(_guard)) -> dict
     The first step of a new site, so the spending caps are checked here too:
     better refused now than after correcting a brief that cannot be built.
     """
+    limits.check_provider()
     _check_money(user)
     _check_media(user)
     from sparrow.agents.interviewer import BriefDraft
@@ -985,6 +1101,7 @@ def create_project(body: CreateProject, response: Response,
         (d / steps.MAIN_REFERENCE).write_text(body.main_reference.strip())
     (d / steps.FLOW).write_text(body.flow)
     steps.make_workspace(_run_for(body.project_id), SCAFFOLD)
+    db.project(d)
     response.headers["Location"] = f"{V1}/projects/{body.project_id}"
     return {"project_id": body.project_id, "stage": Stage.BRIEF.value}
 
@@ -1088,7 +1205,7 @@ def _project_rows(user: auth.User) -> list[dict[str, Any]]:
     reports the record as unreadable.
     """
     out = []
-    for f in PROJECTS.glob("*/blackboard.json"):
+    for f in _boards(user, shared=True):
         d = f.parent
         # Checked before anything is read from the project: a row the user may
         # not see must not cost a blackboard parse or a preview check either.
@@ -1209,6 +1326,7 @@ def patch_brief(pid: str, body: BriefPatch) -> dict[str, Any]:
         name = steps.record_product_name(run, body.product_name)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    db.project(PROJECTS / pid)
     return {"project_id": pid, "product_name": name,
             "next": "imagery generated before this still shows the old name — "
                     f"POST {V1}/projects/{pid}/rebuilds with the assets that carry a brand"}
@@ -1233,6 +1351,7 @@ def patch_project(pid: str, body: ProjectPatch,
     # kept as it is, so a legacy project gets its owner written down here.
     owner = auth.read_access(d)["owner"] or user.sub
     auth.write_access(d, owner, public_read=body.public_read)
+    db.project(d)
     return {"project_id": pid, "public_read": body.public_read}
 
 
@@ -1290,6 +1409,7 @@ def start_run(pid: str, response: Response,
         response.status_code = 200
     else:
         with _MONEY:
+            _check_open()
             busy = [l for l in _LIVE.values() if not l.done and l.user == user.sub]
             if len(busy) >= limits.max_parallel_runs():
                 raise limits.too_many(
@@ -1305,7 +1425,9 @@ def start_run(pid: str, response: Response,
                         e.detail += (" One unfinished site a day may be completed past the "
                                      "limit, and today that was another one.")
                     raise
-            _mark_site(pid, "started_at")
+            first = _mark_site(pid, "started_at")
+            if first:
+                _tell_build(pid, "started")
             live = _Live(pid, run, user=user.sub).start()
     view = _run_view(live)
     response.headers["Location"] = view["links"]["self"]
@@ -1372,11 +1494,14 @@ def stop_run(pid: str, rid: str) -> dict[str, Any]:
         raise HTTPException(409, f"run {rid!r} is not running")
     if live is not None:
         live.run.stop_requested = True
-    agent = False
-    try:
-        agent = Workshop().cancel(pid)
-    except (WorkshopError, OSError, httpx.HTTPError):
-        pass                    # no workshop configured, or it is down: nothing to cancel
+    edit, agent = _EDITS.get(pid), False
+    if edit is not None and edit.waiting:
+        edit.stopped = agent = True         # still in the line: it never starts
+    else:
+        try:
+            agent = Workshop().cancel(pid)
+        except (WorkshopError, OSError, httpx.HTTPError):
+            pass                # no workshop configured, or it is down: nothing to cancel
     if live is None and not agent:
         raise HTTPException(409, "nothing is running for this project")
     return {"project_id": pid, "run_id": live.id if live else None,
@@ -1927,6 +2052,8 @@ class _Edit:
         self.user = user
         self.spent_at_start = _real_spend(pid)["total"]
         self.over = False
+        self.waiting = self.stopped = False
+        self.outcome = ("done", "")
         self.ended = threading.Event()
 
     def spent(self) -> float:
@@ -1934,41 +2061,62 @@ class _Edit:
 
     def end(self) -> None:
         self.ended.set()
+        awake.BUILDS.leave(self, *self.outcome)
         if _EDITS.get(self.pid) is self:
+            rooms.release(self.pid)
             _EDITS.pop(self.pid, None)
 
     def stream(self, run: Run, message: str, on_done=None) -> StreamingResponse:
-        """Start the turn; answer with its events. A refusal is an HTTP error."""
-        try:
-            ws = _workshop()
-            _handover(self.pid, run, ws)
-            limits.mark_work(PROJECTS / self.pid, "edit")
-            events = ws.turn(self.pid, message, gateway.TOKENS.issue(self.pid))
-            first = next(events)
-        except WorkshopError as e:
-            self.end()
-            raise _relay(e)
-        except BaseException:
-            self.end()
-            raise
+        """Start the turn; answer with its events. A refusal is an HTTP error, or,
+        when every place is taken and it had to wait first, an event."""
         q: queue.Queue = queue.Queue()
-        threading.Thread(target=self._pump, args=(first, events, q, on_done),
-                         name=f"edit:{self.pid}", daemon=True).start()
-        threading.Thread(target=self._watch, args=(ws,),
-                         name=f"edit-watch:{self.pid}", daemon=True).start()
+        moved, refused = threading.Event(), []
 
-        def sse():
-            while True:
-                try:
-                    ev = q.get(timeout=15)
-                except queue.Empty:
-                    yield ": keepalive\n\n"
-                    continue
-                if ev is None:
+        def say(ahead: int) -> None:
+            self.waiting = True
+            q.put({"kind": "status", "text": "waiting for a free place, "
+                   + (f"{ahead} ahead of you" if ahead else "you are next")})
+            moved.set()
+
+        def go() -> None:
+            try:
+                if not awake.BUILDS.enter(self, say, lambda: self.stopped,
+                                          (self.pid, self.user, "edit")):
+                    self.outcome = ("stopped", "")
+                    q.put({"kind": "error", "stopped": True, "text": "Stopped before it began."})
                     return
-                yield f"data: {json.dumps(ev)}\n\n"
+                rooms.hold(self.pid)
+                ws = _workshop()
+                _handover(self.pid, run, ws)
+                limits.mark_work(PROJECTS / self.pid, "edit")
+                events = ws.turn(self.pid, message, gateway.TOKENS.issue(self.pid))
+                first = next(events)
+            except BaseException as e:  # noqa: BLE001 — told to whoever asked, one way or the other
+                self.outcome = ("failed", str(e) or type(e).__name__)
+                refused.append(_relay(e) if isinstance(e, WorkshopError) else e)
+                if self.waiting:
+                    said = getattr(refused[0], "detail", None) or str(e) or type(e).__name__
+                    ev = {"kind": "error", "text": str(said)}
+                    _studio_failed(self.pid, ev)
+                    q.put(ev)
+                return
+            else:
+                self.waiting = False
+                threading.Thread(target=self._watch, args=(ws,),
+                                 name=f"edit-watch:{self.pid}", daemon=True).start()
+                moved.set()
+                self._pump(first, events, q, on_done)
+            finally:
+                self.end()
+                q.put(None)
+                moved.set()
 
-        return StreamingResponse(sse(), media_type="text/event-stream")
+        threading.Thread(target=go, name=f"edit:{self.pid}", daemon=True).start()
+        moved.wait()
+        if refused and not self.waiting:
+            raise refused[0]
+
+        return StreamingResponse(_tail(q), media_type="text/event-stream")
 
     def _pump(self, first: dict, events, q: queue.Queue, on_done) -> None:
         try:
@@ -1978,18 +2126,20 @@ class _Edit:
                                         "edit should. Nothing from it was kept, and your site is "
                                         "as it was. Try asking for a smaller change."}
                 _studio_failed(self.pid, ev)
+                if ev.get("kind") == "error" and not (self.over or ev.get("stopped")) and limits.is_out():
+                    ev = {**ev, "text": limits.OUT_OF_AI}
+                if ev.get("kind") == "error":
+                    self.outcome = ("stopped" if ev.get("stopped") else "failed", str(ev.get("text", "")))
                 if ev.get("kind") == "done":
                     gateway.site_changed(self.pid)
                     if on_done is not None and not ev.get("reverted"):
                         on_done()
                 q.put(ev)
         except Exception as e:  # noqa: BLE001 — whatever broke, the listener hears and the edit ends
-            ev = {"kind": "error", "text": str(e) or type(e).__name__}
+            self.outcome = ("failed", str(e) or type(e).__name__)
+            ev = {"kind": "error", "text": self.outcome[1]}
             _studio_failed(self.pid, ev)
             q.put(ev)
-        finally:
-            self.end()
-            q.put(None)
 
     def _watch(self, ws: Workshop) -> None:
         """Stop an edit that has cost more than any real one: the agent is stuck,
@@ -2012,12 +2162,39 @@ class _Edit:
 
 _EDITS: dict[str, _Edit] = {}
 
+# A build older than this is not carried on by itself: its owner has gone, or the
+# office was off for a reason.
+CARRY_ON_WITHIN = 6 * 3600.0
+
+
+def _carry_on(left: list[dict]) -> None:
+    """The office was restarted. A build that waited keeps its turn; one that ran
+    goes on from the stage it was at, once: if it is what stopped the office, it
+    must not do so for ever. An edit is lost with the request that made it."""
+    for job in left:
+        pid = job["project_id"]
+        attempt = job["attempt"] + bool(job["started"])
+        if (job["kind"] != "build" or attempt > 2 or job["age"] > CARRY_ON_WITHIN
+                or auth.is_blocked(job["user_id"]) or awake.closing()):
+            continue
+        try:
+            with _MONEY:
+                run = _run_for(pid)
+                _not_in_studio(pid, advancing=True)
+                if pid in _LIVE or run.pending is not None or run.stage is Stage.DONE:
+                    continue
+                _Live(pid, run, user=job["user_id"], attempt=attempt).start()
+            print(f"queue: carrying on with {pid}", flush=True)
+        except Exception as e:  # noqa: BLE001 — one that cannot must not hold up the next
+            print(f"queue: could not carry on with {pid}: {type(e).__name__}: {e}", flush=True)
+
 
 def _begin_edit(pid: str, user: auth.User) -> _Edit:
     """Let an edit start, or refuse it. One at a time per user, so an edit that
     crosses the cap is the only one that does: with several started together,
     each passed the check on the money the others were about to spend."""
     with _MONEY:
+        _check_open()
         if pid in _EDITS:
             raise HTTPException(409, "an edit is already running on this site")
         busy = [e for e in _EDITS.values() if e.user == user.sub]
@@ -2029,6 +2206,22 @@ def _begin_edit(pid: str, user: auth.User) -> _Edit:
         _check_money(user)
         edit = _EDITS[pid] = _Edit(pid, user.sub)
         return edit
+
+
+_EARLY: dict[str, str] = {}     # user -> the project whose room was opened for them
+
+
+@v1.post("/projects/{pid}/studio/room", tags=["studio"], status_code=204,
+         summary="The owner is writing a request: have the site's container ready")
+def studio_room(pid: str, user: auth.User = Depends(_guard)) -> Response:
+    """A hint, so always 204. Nothing opens for somebody who could not send the
+    request, for a second site of the same person, or in the last free place."""
+    other = _EARLY.get(user.sub)
+    if (rooms.on() and not awake.closing() and not _past_cap(user) and _in_studio(pid)
+            and (other in (None, pid) or rooms.current(other) is None)
+            and rooms.ready(pid, spare=1)):
+        _EARLY[user.sub] = pid
+    return Response(status_code=204)
 
 
 @v1.post("/projects/{pid}/studio/turns", tags=["studio"],
@@ -2248,9 +2441,27 @@ def studio_pages(pid: str) -> list[str]:
     return store.routes(PROJECTS / pid / "workspace" / "out")
 
 
+@v1.post("/activity", tags=["meta"], status_code=204,
+         summary="Somebody is using the console (so the machine stays on)")
+def somebody_is_here() -> Response:
+    """Nothing to do: every write counts (`log_requests`), this one included."""
+    return Response(status_code=204)
+
+
 @app.get("/health", tags=["projects"], summary="Liveness")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/activity", include_in_schema=False)
+def activity(request: Request) -> dict[str, Any]:
+    """For `sleeper`, on this machine. The console does not forward it."""
+    if (request.client.host if request.client else "") not in _LOOPBACK:
+        raise HTTPException(404, "Not Found")
+    # An open room is not saved yet, and nobody would be left to close it.
+    return {"busy": any(not l.done for l in list(_LIVE.values())) or bool(_EDITS)
+            or (rooms.on() and bool(rooms.everyone())),
+            "idle_seconds": round(awake.idle_seconds())}
 
 
 # Last, on purpose — see where `v1` is declared.
