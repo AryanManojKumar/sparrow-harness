@@ -61,12 +61,15 @@ def checks() -> dict[str, Callable[[], str | None]]:
         return None if used < DISK_LIMIT else (
             f"{used:.0%} used, {u.free / 1e9:.1f} GB free (alert at {DISK_LIMIT:.0%})")
 
-    return {
+    out = {
         "office": lambda: _get(f"{office}/health"),
         "gateway": lambda: _get(f"{gateway}/health"),
         "workshop": lambda: _get(f"{workshop}/health"),
         "disk": disk,
     }
+    if os.environ.get("SPARROW_ROOMS", "").strip():
+        del out["workshop"]         # each project has its own, while it needs one
+    return out
 
 
 def _load() -> dict:

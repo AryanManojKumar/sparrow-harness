@@ -36,6 +36,7 @@ again rather than guessing.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -43,9 +44,12 @@ import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import HTTPException
+
+from sparrow import db
 
 
 @dataclass(frozen=True)
@@ -61,6 +65,8 @@ _MODEL_CALLS: list[tuple[str | None, re.Pattern, Budget]] = [
     # Starts or continues paid pipeline work, or an agent turn: the expensive ones.
     ("POST", re.compile(r"^/v1/projects/[^/]+/runs$"), Budget("runs", 10, 3600)),
     ("POST", re.compile(r"^/v1/projects/[^/]+/studio/turns$"), Budget("runs", 10, 3600)),
+    # Opens a container for some minutes, before anything is asked of it.
+    ("POST", re.compile(r"^/v1/projects/[^/]+/studio/room$"), Budget("rooms", 20, 86400)),
     ("POST", re.compile(r"^/v1/projects/[^/]+/followups$"), Budget("runs", 10, 3600)),
     # One model call each, cents not dollars.
     ("POST", re.compile(r"^/v1/briefs$"), Budget("briefs", 30, 3600)),
@@ -169,6 +175,22 @@ def total_daily_cap() -> float:
         return 50.0
 
 
+def monthly_cap() -> float:
+    """Dollars for everyone together in one calendar month (UTC). Off unless set:
+    what is right depends on whose money it is."""
+    try:
+        return max(0.0, float(os.environ.get("SPARROW_MONTHLY_SPEND_USD") or 0))
+    except ValueError:
+        return 0.0
+
+
+def month(now: float | None = None) -> tuple[float, str]:
+    """(when this month began, the day the next one does, as "1 January")."""
+    t = datetime.fromtimestamp(time.time() if now is None else now, UTC)
+    first = t.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return first.timestamp(), (first + timedelta(days=32)).strftime("1 %B")
+
+
 # What one build is assumed to cost until it has: measured $6–10.
 RESERVE = 10.0
 # Three times a normal build. In flight, it only raises an alert — the build
@@ -257,6 +279,9 @@ def spent_since(project_dirs: list[Path], since: float, spender: str | None = No
     Image and video generation are not metered in dollars (OVERVIEW.md), so
     they do not count: this is the LLM spend, the part that scales with use.
     """
+    known = db.total("pipeline", since, [d.name for d in project_dirs], spender)
+    if known is not None:
+        return known
     total = 0.0
     for d in project_dirs:
         log = d / "logs" / "run.jsonl"
@@ -297,6 +322,9 @@ def gateway_spent_since(usage_log: Path, pids: set[str] | None, since: float) ->
     they held $23.80 of the $31.57 the gateway had billed. So the agent is
     counted here, in full, and `spent_since` skips those summaries.
     """
+    known = db.total("agent", since, None if pids is None else sorted(pids))
+    if known is not None:
+        return known
     total = 0.0
     try:
         lines = usage_log.read_text(encoding="utf-8").splitlines()
@@ -319,7 +347,7 @@ def gateway_spent_since(usage_log: Path, pids: set[str] | None, since: float) ->
 def check_spend(spent_today: float) -> None:
     cap = daily_cap()
     if cap and spent_today >= cap:
-        raise HTTPException(429, f"You've reached your daily spending limit: ${spent_today:.2f} "
+        raise HTTPException(429, f"You've reached your AI limit for today: ${spent_today:.2f} "
                                  f"of ${cap:.2f} in the last 24 hours. Your sites are safe, and "
                                  "you can start new work once earlier work is a day old.",
                             headers={"Retry-After": "3600"})
@@ -329,14 +357,88 @@ def check_total(spent_today: float, reserved: float) -> None:
     """Refuse new work once everyone's spend, plus what the builds in flight
     may still cost, reaches the cap. The figures are not the caller's business."""
     cap = total_daily_cap()
-    if cap and spent_today + reserved >= cap:
+    if cap and spent_today >= cap:
         refuse_total()
+    if cap and spent_today + reserved >= cap:
+        refuse_busy()
+
+
+def check_month(spent: float, reserved: float) -> None:
+    cap = monthly_cap()
+    if cap and spent >= cap:
+        raise HTTPException(429, "This month's AI limit is reached, so new sites and edits are "
+                                 f"paused until {month()[1]}. Your work is safe, and finished "
+                                 "sites stay open.", headers={"Retry-After": "86400"})
+    if cap and spent + reserved >= cap:
+        refuse_busy()
 
 
 def refuse_total() -> None:
-    raise HTTPException(429, "Sparrow is at its limit for today, so new sites and edits are "
-                             "paused. Your work is safe — please try again in a few hours.",
+    raise HTTPException(429, "Today's AI limit is reached, so new sites and edits are paused. "
+                             "Your work is safe. Please try again in a few hours.",
                         headers={"Retry-After": "3600"})
+
+
+def refuse_busy() -> None:
+    """Not used up: what is left is set aside for the sites being built, and most
+    of them need less than that."""
+    raise HTTPException(429, "Sparrow is busy: the AI budget that is left is set aside for sites "
+                             "being built right now. Please try again in about 15 minutes.",
+                        headers={"Retry-After": "900"})
+
+
+# ── the provider's own limit ────────────────────────────────────────────────
+# When the AI account itself has no money left, every call fails. The office and
+# the gateway both see it, in two processes, so what they saw is in a file.
+
+OUT_OF_AI = ("The AI limit is reached, so Sparrow is paused for now. Your work is safe: once "
+             "it opens again you can carry on from here.")
+OUT_FOR = 900.0
+_NO_MONEY = re.compile(r"insufficient_quota|billing_hard_limit|credit balance|out of credit"
+                       r"|out of call volume quota|exceeded your current quota"
+                       r"|budget\b.{0,40}\bexceeded|exceeded\b.{0,40}\bbudget", re.I | re.S)
+
+
+class AILimitReached(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__(OUT_OF_AI)
+
+
+def no_money(status: int, said: str) -> bool:
+    """Whether an answer means the account is empty. Not a rate limit, which has
+    the same number and is over in a minute. Azure API Management answers a used-up
+    quota with 403 (429 is its rate limit), in words it does not document."""
+    if status == 402 or (status == 403 and "quota" in said.lower()):
+        return True
+    return status in (400, 403, 429) and bool(_NO_MONEY.search(said))
+
+
+def _out_file() -> Path:
+    from sparrow import telemetry
+    return telemetry.LOG_DIR / "out-of-ai.json"
+
+
+def ran_out() -> None:
+    from sparrow import alerts
+    with contextlib.suppress(OSError):
+        _out_file().parent.mkdir(parents=True, exist_ok=True)
+        _out_file().write_text(json.dumps({"at": time.time()}), encoding="utf-8")
+    alerts.notify("out-of-ai", "The AI account has no credit left",
+                  "The provider refuses every call. People are told the AI limit is reached. "
+                  "Add credit or raise the budget there; Sparrow tries again by itself.")
+
+
+def is_out() -> bool:
+    try:
+        return time.time() - float(json.loads(_out_file().read_text(encoding="utf-8"))["at"]) < OUT_FOR
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def check_provider() -> None:
+    """Refused for a while, then one try is let through to see if it is back."""
+    if is_out():
+        raise HTTPException(429, OUT_OF_AI, headers={"Retry-After": str(int(OUT_FOR))})
 
 
 def refuse_media(kind: str, limit: int) -> None:

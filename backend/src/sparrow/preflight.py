@@ -74,10 +74,12 @@ def _node_major() -> int | None:
 def _has_chromium() -> bool:
     try:
         from playwright.sync_api import sync_playwright
+
+        from sparrow.browser import launch
         with sync_playwright() as pw:
             # Opened, not just found: on a fresh server the file can be there
             # while the system libraries it needs are not.
-            pw.chromium.launch().close()
+            launch(pw).close()
             return True
     except Exception:  # noqa: BLE001 — any failure to answer means it is unusable
         return False
@@ -102,6 +104,12 @@ def _node() -> list[Missing]:
         Missing(f"Node {NODE_MAJOR}+", f"found {f'v{major}' if major else 'none'}")]
 
 
+def _jail() -> list[Missing]:
+    return [] if _jail_works() else [
+        Missing("a working bwrap jail", "install bubblewrap, and set "
+                "kernel.apparmor_restrict_unprivileged_userns=0 (Ubuntu 24.04)")]
+
+
 def _ffmpeg() -> list[Missing]:
     gone = [t for t in ("ffmpeg", "ffprobe") if not shutil.which(t)]
     return [Missing(" and ".join(gone), "generated videos ship uncompressed (tens of MB) and "
@@ -116,15 +124,39 @@ _PROVIDER_KEYS = {"azure": ("AZURE_APIM_KEY", "AZURE_APIM_BASE_URL"),
 
 def office_process(env: Mapping[str, str | None]) -> list[Missing]:
     """What the office and gateway need: tools, browser, `backend/.env`."""
-    out = [*_browser(), *_ffmpeg()]
+    rooms = setting(env, "SPARROW_ROOMS").lower()
+    # With rooms every page is opened in a container, never on this machine.
+    out = [*([] if rooms else _browser()), *_ffmpeg()]
     provider = (setting(env, "SPARROW_PROVIDER") or "openai").lower()
-    keys = [*_PROVIDER_KEYS.get(provider, ()), "GATEWAY_SECRET", "WORKSHOP_TOKEN"]
+    if rooms not in ("", "docker", "azure"):
+        out.append(Missing("SPARROW_ROOMS", "must be docker, azure or empty"))
+    needs = {"": ["WORKSHOP_TOKEN"], "docker": ["SPARROW_ROOM_LLM_URL"],
+             "azure": ["SPARROW_ROOM_LLM_URL", "SPARROW_ROOM_ENVIRONMENT", "SPARROW_ROOM_REGION",
+                       "SPARROW_ROOM_IMAGE", "SPARROW_OFFICE_PUBLIC_IP"]}
+    keys = [*_PROVIDER_KEYS.get(provider, ()), "GATEWAY_SECRET", *needs.get(rooms, [])]
     if provider not in _PROVIDER_KEYS:
         out.append(Missing("SPARROW_PROVIDER", "must be azure, openai or anthropic"))
     if setting(env, "SPARROW_AUTH").lower() != "off":
         keys += ["AUTH0_DOMAIN", "AUTH0_AUDIENCE"]
     out += [Missing(k, "set it in backend/.env") for k in keys if not setting(env, k)]
-    if not (setting(env, "ELEVENLABS_API_KEY") or setting(env, "elevenlabs")):
+    if database := setting(env, "DATABASE_URL"):
+        at = urlsplit(database)
+        safe = {"sslmode=require", "sslmode=verify-ca", "sslmode=verify-full"}
+        if at.scheme not in ("postgres", "postgresql"):
+            out.append(Missing("DATABASE_URL", "must start with postgresql://"))
+        elif at.hostname not in ("localhost", "127.0.0.1", "::1") and not safe & set(at.query.split("&")):
+            out.append(Missing("DATABASE_URL", "must end with ?sslmode=require: without it the "
+                               "password and everything else can cross the network unencrypted"))
+    own_key = setting(env, "ELEVENLABS_API_KEY") or setting(env, "elevenlabs")
+    if setting(env, "SPARROW_VAULT_URL"):
+        if not setting(env, "SPARROW_VAULT_URL").startswith("https://"):
+            out.append(Missing("SPARROW_VAULT_URL", "must start with https://"))
+        if len(setting(env, "SPARROW_VAULT_SECRET")) < 64:
+            out.append(Missing("SPARROW_VAULT_SECRET", "make it with cloudflare/make-secret.mjs"))
+        if own_key:
+            out.append(Missing("isolation", "the ElevenLabs key is on this machine although the "
+                               "vault holds it; delete the line from backend/.env"))
+    elif not own_key:
         out.append(Missing("ELEVENLABS_API_KEY", "no images or video can be generated",
                            required=False))
     return out
@@ -132,7 +164,7 @@ def office_process(env: Mapping[str, str | None]) -> list[Missing]:
 
 def office(env: Mapping[str, str | None], console: Mapping[str, str | None]) -> list[Missing]:
     """The whole office SERVER: also the console, and what being public demands."""
-    out = [*office_process(env), *_node()]
+    out = [*office_process(env), *_node(), *([] if setting(env, "SPARROW_ROOMS") else _jail())]
     out += [Missing(k, "set it in frontend/.env.local")
             for k in ("AUTH0_DOMAIN", "AUTH0_CLIENT_ID", "AUTH0_CLIENT_SECRET", "AUTH0_SECRET",
                       "AUTH0_AUDIENCE", "APP_BASE_URL") if not setting(console, k)]
@@ -156,6 +188,13 @@ def office(env: Mapping[str, str | None], console: Mapping[str, str | None]) -> 
     if not setting(env, "SPARROW_ALERT_WEBHOOK"):
         out.append(Missing("SPARROW_ALERT_WEBHOOK", "nobody is told when something breaks",
                            required=False))
+    try:
+        monthly = float(setting(env, "SPARROW_MONTHLY_SPEND_USD") or 0) > 0
+    except ValueError:
+        monthly = False
+    if not monthly:
+        out.append(Missing("SPARROW_MONTHLY_SPEND_USD", "not set: only the AI provider's own limit "
+                           "caps a whole month", required=False))
     for name, what in (("SPARROW_DAILY_SPEND_USD", "spending cap per user"),
                        ("SPARROW_TOTAL_DAILY_SPEND_USD", "spending cap across all users"),
                        ("SPARROW_DAILY_IMAGES", "image limit per user"),
@@ -177,15 +216,17 @@ def workshop(env: Mapping[str, str | None], root: Path = ROOT) -> list[Missing]:
     out = [*_browser(), *_node(), *_ffmpeg()]
     if not shutil.which("git"):
         out.append(Missing("git", "checkpoints and undo use it"))
-    if not _jail_works():
-        out.append(Missing("a working bwrap jail", "install bubblewrap, and set "
-                           "kernel.apparmor_restrict_unprivileged_userns=0 (Ubuntu 24.04)"))
+    out += _jail()
     deps = Path(setting(env, "WORKSHOP_DEPS") or root / "scaffold")
     if not (deps / "node_modules").is_dir():
         out.append(Missing("site libraries", f"run pnpm install in {deps}"))
     if len(setting(env, "WORKSHOP_TOKEN")) < 24:
         out.append(Missing("WORKSHOP_TOKEN", "set it in backend/workshop.env, the same value "
                            "as the office's"))
+    neighbour = setting(env, "WORKSHOP_NEIGHBOUR")
+    if neighbour and os.access(neighbour, os.R_OK | os.X_OK):
+        out.append(Missing("isolation", f"this user can look inside {neighbour}, the office's "
+                           "folder; it must belong to another user, with mode 750"))
     if (root / "backend" / ".env").exists():
         out.append(Missing("isolation", "backend/.env is on this machine; the office's keys "
                            "must never be here — delete it"))

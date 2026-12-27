@@ -150,7 +150,7 @@ def test_an_edit_that_crosses_the_cap_finishes_and_the_next_is_refused(client, a
     _until(edit.ended.is_set)
     assert shop.cancelled == []
     r = client.post("/v1/projects/p2/studio/turns", json={"message": "hi"})
-    assert r.status_code == 429 and "daily spending limit" in r.json()["detail"]
+    assert r.status_code == 429 and "AI limit for today" in r.json()["detail"]
 
 
 def test_a_refused_turn_leaves_no_edit_behind(client, api, shop, monkeypatch):  # noqa: F811
@@ -190,7 +190,7 @@ def test_edits_in_progress_are_set_aside_from_the_total(client, api, shop, tmp_p
     _log_cost(tmp_path, "p1", 47.0)
     _edit(api, "p1")                                      # 47 + 4 set aside
     r = client.post("/v1/projects/p2/studio/turns", json={"message": "hi"})
-    assert r.status_code == 429 and "at its limit for today" in r.json()["detail"]
+    assert r.status_code == 429 and "Sparrow is busy" in r.json()["detail"]
 
 
 # ── the gateway's ceiling ─────────────────────────────────────────────────

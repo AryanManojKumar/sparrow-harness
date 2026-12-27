@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterator
 
-from sparrow import auth, limits, telemetry
+from sparrow import auth, db, limits, telemetry
 
 KINDS = ("image", "video")
 _LIMITS = {  # env name, default
@@ -71,6 +71,8 @@ def _ledger() -> Path:
 
 
 def _append(row: dict) -> None:
+    row = {**row, "ref": db.new_ref()}
+    db.spent("media", json.dumps(row))
     try:
         _ledger().parent.mkdir(parents=True, exist_ok=True)
         with _WRITE, _ledger().open("a", encoding="utf-8") as f:
@@ -98,6 +100,9 @@ def refund(claim: dict | None) -> None:
 def used(since: float, pids: set[str] | None = None) -> dict[str, int]:
     """Generations since `since`, by kind (`pids=None`: every project)."""
     out = dict.fromkeys(KINDS, 0)
+    known = db.made(since, None if pids is None else sorted(pids))
+    if known is not None:
+        return out | known
     try:
         lines = _ledger().read_text(encoding="utf-8").splitlines()
     except OSError:

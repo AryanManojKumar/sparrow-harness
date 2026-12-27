@@ -15,7 +15,7 @@ from sparrow import alerts, preflight
 ENV = {"SPARROW_PROVIDER": "azure", "AZURE_APIM_KEY": "azure-key-value", "GATEWAY_SECRET": "g" * 32,
        "AZURE_APIM_BASE_URL": "https://x.example", "WORKSHOP_TOKEN": "w" * 32,
        "AUTH0_DOMAIN": "d", "AUTH0_AUDIENCE": "a", "ELEVENLABS_API_KEY": "e",
-       "SPARROW_ALERT_WEBHOOK": "https://discord.test/hook", "SPARROW_DAILY_SPEND_USD": "20",
+       "SPARROW_ALERT_WEBHOOK": "https://discord.test/hook", "SPARROW_DAILY_SPEND_USD": "20", "SPARROW_MONTHLY_SPEND_USD": "100",
        "SPARROW_PREVIEW_URL": "https://sparrow-sites.example.net"}
 WEB = {"AUTH0_DOMAIN": "d", "AUTH0_CLIENT_ID": "c", "AUTH0_CLIENT_SECRET": "s",
        "AUTH0_SECRET": "x", "AUTH0_AUDIENCE": "a", "APP_BASE_URL": "https://sparrow.example"}
@@ -67,8 +67,9 @@ def test_a_public_server_with_sign_in_off_is_refused():
 
 
 def test_no_spending_cap_and_no_alerts_are_pointed_out():
-    found = preflight.office({**ENV, "SPARROW_DAILY_SPEND_USD": "0", "SPARROW_ALERT_WEBHOOK": ""}, WEB)
-    assert names(found) == {"SPARROW_DAILY_SPEND_USD", "SPARROW_ALERT_WEBHOOK"}
+    found = preflight.office({**ENV, "SPARROW_DAILY_SPEND_USD": "0", "SPARROW_MONTHLY_SPEND_USD": "",
+                               "SPARROW_ALERT_WEBHOOK": ""}, WEB)
+    assert names(found) == {"SPARROW_DAILY_SPEND_USD", "SPARROW_MONTHLY_SPEND_USD", "SPARROW_ALERT_WEBHOOK"}
     assert not any(m.required for m in found)
 
 
@@ -120,3 +121,29 @@ def test_the_office_starts_with_the_template_left_blank():
     r = subprocess.run([sys.executable, "-c", "import sparrow.api"], capture_output=True,
                        text=True, timeout=120, env={**os.environ, **blank})
     assert r.returncode == 0, r.stderr[-800:]
+
+
+def test_rooms_ask_for_their_own_settings_and_not_a_shared_password():
+    names = {m.what for m in preflight.office_process({"SPARROW_ROOMS": "azure"})}
+    assert "SPARROW_ROOM_ENVIRONMENT" in names and "WORKSHOP_TOKEN" not in names
+    assert "SPARROW_ROOMS" in {m.what for m in preflight.office_process({"SPARROW_ROOMS": "dokcer"})}
+
+
+def test_with_rooms_the_office_needs_no_browser_and_no_jail(monkeypatch):
+    monkeypatch.setattr(preflight, "_has_chromium", lambda: False)
+    monkeypatch.setattr(preflight, "_jail_works", lambda: False)
+    needs = {"Chromium", "a working bwrap jail"}
+    assert needs <= names(preflight.office(ENV, WEB))
+    assert not needs & names(preflight.office({**ENV, "SPARROW_ROOMS": "azure"}, WEB))
+
+
+@pytest.mark.parametrize("address, fine", [
+    ("postgresql://u:hidden@db.example.com/s?sslmode=require", True),
+    ("postgresql://u:hidden@127.0.0.1:5432/s", True),
+    ("postgresql://u:hidden@db.example.com/s", False),
+    ("postgresql://u:hidden@db.example.com/s?sslmode=prefer", False),
+    ("mysql://u:hidden@127.0.0.1/s", False),
+])
+def test_a_database_elsewhere_must_be_reached_encrypted(address, fine):
+    found = [m for m in preflight.office({"DATABASE_URL": address}, {}) if m.what == "DATABASE_URL"]
+    assert bool(found) != fine and "hidden" not in str(found)

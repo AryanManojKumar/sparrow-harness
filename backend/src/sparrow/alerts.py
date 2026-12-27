@@ -5,6 +5,9 @@ was told about any of them. This sends the ones worth waking up for to a
 Discord channel (`SPARROW_ALERT_WEBHOOK`, a webhook URL — a credential, so it
 lives in backend/.env only). Unset, alerts are only logged.
 
+The same channel hears of every site: started, first version ready, stopped by
+its owner (`api._tell_build`).
+
 Three rules keep it usable:
 
 - **Grouped.** One message per kind of problem per window

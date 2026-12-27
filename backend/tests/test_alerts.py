@@ -239,3 +239,11 @@ def test_a_blip_that_never_alerted_recovers_silently():
 def test_the_watchdog_checks_everything_it_promises():
     assert set(watchdog.checks()) == {"office", "gateway", "workshop", "disk"}
     assert watchdog.checks()["disk"]() is None or "used" in watchdog.checks()["disk"]()
+
+
+def test_with_a_container_per_project_no_shared_workshop_is_missed(monkeypatch):
+    from sparrow import watchdog
+    monkeypatch.delenv("SPARROW_ROOMS", raising=False)
+    assert "workshop" in watchdog.checks()
+    monkeypatch.setenv("SPARROW_ROOMS", "azure")
+    assert set(watchdog.checks()) == {"office", "gateway", "disk"}
