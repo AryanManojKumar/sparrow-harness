@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The Azure side of Sparrow with one container per project. Run on your own
-# computer, in the repo, signed in with `az login`, with Docker running. Running it
-# again changes only what is different, and sends the newest room image.
+# computer, in the repo, signed in with `az login`. Running it again changes only what
+# is different, and has the server build the room image from your last commit.
 #
 #   REGION=<region> MY_IP=<your address> LOOK=1 deploy/azure/setup.sh    only shows what it would make
 #   REGION=<region> MY_IP=<your address> ALERT_EMAIL=<yours> deploy/azure/setup.sh
@@ -11,7 +11,7 @@
 set -euo pipefail
 export MSYS_NO_PATHCONV=1       # Git Bash would rewrite Azure's /subscriptions/... names
 umask 077
-REGION="${REGION:?for example centralindia}"
+REGION="${REGION:?for example eastasia}"
 MY_IP="${MY_IP:?your own public address, the only one SSH will accept}"
 GROUP="${GROUP:-sparrow}"
 BUDGET="${BUDGET:-17}"          # dollars a month: a $100 credit over six months
@@ -57,7 +57,6 @@ if [ -n "${LOOK:-}" ]; then
   az deployment sub what-if "${FILES[@]}"
   exit 0
 fi
-{ command -v docker && docker info; } >/dev/null 2>&1 || die "start Docker first (it builds the room image)"
 
 say "Services this subscription must know"
 for service in App Compute ContainerRegistry DBforPostgreSQL Network; do
@@ -110,13 +109,34 @@ ROOMS="$(made roomsGroup)"
 
 say "The room image"
 IMAGE="$SERVER/sparrow-room:$(date -u +%Y%m%d-%H%M%S)"
-docker build --platform linux/amd64 -f "$(native "$HERE/deploy/room/Dockerfile")" -t "$IMAGE" "$(native "$HERE")"
-az acr login -n "$REGISTRY" -o none
-docker push -q "$IMAGE"
+# On the server, which is next to the store (room-image.sh). What git has, so no
+# settings file can come along.
+wait_for "$IP"
+on_server "$IP" "sudo rm -rf /run/room-image /var/tmp/room && sudo install -d -m 700 /run/room-image /var/tmp/room"
+git -C "$(native "$HERE")" -c core.autocrlf=false archive "${SOURCE_REF:-HEAD}" scaffold/package.json scaffold/pnpm-lock.yaml \
+    scaffold/pnpm-workspace.yaml backend/pyproject.toml backend/uv.lock backend/README.md backend/src \
+    deploy/room |
+  ssh "${TRY[@]}" "azureuser@$IP" "sudo tar -x -C /var/tmp/room"
+ssh "${TRY[@]}" "azureuser@$IP" "sudo sh -c 'cat > /run/room-image/build.sh'" < "$HERE/deploy/azure/room-image.sh"
+az acr login -n "$REGISTRY" --expose-token --query accessToken -o tsv 2>/dev/null | tr -d '\r\n' |
+  ssh "${TRY[@]}" "azureuser@$IP" "sudo sh -c 'umask 077; cat > /run/room-image/login'"
+# Its own service: it goes on when this connection drops.
+on_server "$IP" "sudo systemd-run -q --collect --unit=room-image bash /run/room-image/build.sh '$IMAGE' /var/tmp/room"
+RESULT=""
+for _ in $(seq 120); do
+  sleep 15
+  RESULT="$(on_server "$IP" "sudo cat /run/room-image/result 2>/dev/null" 2>/dev/null || true)"
+  [ -z "$RESULT" ] || break
+done
+[ "$RESULT" = done ] || die "the room image was not made (${RESULT:-no answer in 30 minutes}): sudo journalctl -u room-image on the server"
+echo "$IMAGE"
 
 say "Settings, straight to the server (passwords are not shown)"
 READER=""
-if [ -n "$NEW" ]; then
+# Its own step, not in rooms.bicep: deploying the login again erases its password.
+HAS="$(az acr token show -n rooms -r "$REGISTRY" --query 'length(credentials.passwords || `[]`)' -o tsv 2>/dev/null | tr -d '\r' || true)"
+[ -n "$HAS" ] || az acr token create -n rooms -r "$REGISTRY" --scope-map read-room --no-passwords true -o none
+if [ -n "$NEW" ] || [ "${HAS:-0}" = 0 ]; then
   READER="$(az acr token credential generate -n rooms -r "$REGISTRY" --password1 \
     --query 'passwords[0].value' -o tsv 2>/dev/null | tr -d '\r')"
   [ -n "$READER" ] || die "the registry gave no password"
@@ -125,8 +145,8 @@ fi
   printf 'SPARROW_ROOMS=azure\nSPARROW_ROOM_IMAGE=%s\nSPARROW_ROOM_ENVIRONMENT=%s\nSPARROW_ROOM_REGION=%s\n' \
     "$IMAGE" "$ENVIRONMENT" "$REGION"
   printf 'SPARROW_OFFICE_PUBLIC_IP=%s\nSPARROW_ROOM_LLM_URL=https://%s/llm/v1\n' "$IP" "$HOST"
+  [ -z "$READER" ] || printf 'SPARROW_ROOM_REGISTRY_USER=rooms\nSPARROW_ROOM_REGISTRY_PASSWORD=%s\n' "$READER"
   if [ -n "$NEW" ]; then
-    printf 'SPARROW_ROOM_REGISTRY_USER=rooms\nSPARROW_ROOM_REGISTRY_PASSWORD=%s\n' "$READER"
     printf 'DATABASE_URL=postgresql://sparrow:%s@%s:5432/sparrow?sslmode=require\n' "$PASSWORD" "$DATABASE"
   fi
 } > "$TMP/settings"

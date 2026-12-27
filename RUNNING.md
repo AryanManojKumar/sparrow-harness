@@ -757,7 +757,7 @@ These are estimates; check the first week's bill.
 
 **Set up**, in this order:
 
-1. On your computer: install the Azure CLI, `az login`, start Docker. Then look, then make it:
+1. On your computer: install the Azure CLI, `az login`. The server builds the room image from your last commit. Then look, then make it:
    `REGION=<region> MY_IP=<yours> LOOK=1 deploy/azure/setup.sh`, and the same without `LOOK=1`
    and with `ALERT_EMAIL=<yours>`. It prints the next steps.
 2. On the server: `sudo git clone <repo> /srv/sparrow && sudo /srv/sparrow/deploy/setup-rooms.sh`.

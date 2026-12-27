@@ -31,7 +31,7 @@
     // Spending, told on Discord (ALERT_WEBHOOK) each morning and at 50, 80 and 100% of
     // MONTH_DOLLARS. An estimate, in dollars. Now and then compare it with the credit in
     // Azure's portal, and put what this did not count in CREDIT_USED.
-    "VM_HOUR": "0.04",
+    "VM_HOUR": "0.053",
     "ROOM_HOUR": "0.22",
     "ROOM_FREE_HOURS": "25",
     "FIXED_MONTH": "6",

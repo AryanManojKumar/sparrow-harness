@@ -25,8 +25,11 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import BinaryIO
+
+import httpx
 
 UID = 1500
 HISTORY = 1501          # the group git gets and the agent does not
@@ -53,9 +56,25 @@ def limited_user(command: list[str], env: dict[str, str], cwd: Path,
             "env", "-i", "-C", str(cwd), *(f"{k}={v}" for k, v in env.items()), *command]
 
 
+def _no_identity(address: str) -> bool:
+    """Azure sets the address in every container, also in one without an identity
+    (measured). So it is asked for one: only a plain "no" counts, and silence or
+    any other answer does not."""
+    header = os.environ.get("IDENTITY_HEADER") or os.environ.get("MSI_SECRET") or ""
+    for _ in range(5):
+        with contextlib.suppress(httpx.HTTPError):
+            said = httpx.get(address, timeout=5, headers={"X-IDENTITY-HEADER": header},
+                             params={"api-version": "2019-08-01",
+                                     "resource": "https://management.azure.com/"})
+            return said.status_code in (401, 403)
+        time.sleep(1)
+    return False
+
+
 def refuse_if_unsafe() -> None:
     """Before the first request: what must be true of the container itself."""
-    if os.environ.get("IDENTITY_ENDPOINT") or os.environ.get("MSI_ENDPOINT"):
+    if (at := os.environ.get("IDENTITY_ENDPOINT") or os.environ.get("MSI_ENDPOINT")) \
+            and not _no_identity(at):
         raise RuntimeError("refusing to start: this container was given a cloud identity, "
                            "and the code it runs could use it")
     if os.getuid() != 0:

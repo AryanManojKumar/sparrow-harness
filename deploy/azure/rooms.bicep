@@ -36,11 +36,7 @@ resource readOnly 'Microsoft.ContainerRegistry/registries/scopeMaps@2023-07-01' 
     actions: ['repositories/sparrow-room/content/read', 'repositories/sparrow-room/metadata/read']
   }
 }
-resource login 'Microsoft.ContainerRegistry/registries/tokens@2023-07-01' = {
-  parent: registry
-  name: 'rooms'
-  properties: { scopeMapId: readOnly.id, status: 'enabled' }
-}
+// setup.sh makes the login itself: made here, each run would erase its password.
 
 resource keeper 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(resourceGroup().id, keeperRole, keeperPrincipal)
