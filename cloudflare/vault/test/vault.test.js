@@ -129,6 +129,8 @@ test("a field, model or size that is not listed is refused", async () => {
     { ...loaf, webhook_url: "https://evil.example" }, { ...loaf, model_id: "dearest-model" },
     { ...loaf, constructor: 1 }, { ...loaf, resolution: "8K" }, { model_id: "gpt-image-2" }, [], null,
     { ...loaf, images: [{ type: "url", url: "https://evil.example/x.png" }] },
+    ...["https://evil.example/x.png", "", "A", 7, null].map((content_base64) => (
+      { ...loaf, images: [{ type: "inline_base64", content_base64, mime_type: "image/png" }] })),
     { ...loaf, images: Array(11).fill({ type: "inline_base64", content_base64: "AA==", mime_type: "image/png" }) },
   ];
   for (const b of bad) assert.equal((await go("POST", "/image", b)).status, 400, JSON.stringify(b)?.slice(0, 80));

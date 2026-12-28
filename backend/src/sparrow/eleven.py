@@ -168,6 +168,51 @@ def _run(kind: str, payload: dict) -> bytes:
         time.sleep(POLL_INTERVAL)
 
 
+# The vault runs on Cloudflare's free plan: 10 ms of work a request, most of it
+# spent on the picture. Measured: 0.4 MB takes about 3 ms, 5 MB about 35.
+REFERENCE_BYTES = 400_000
+_EDGES = (2048, 1536, 1280, 1024, 768, 512, 384)
+
+
+def _reference(image: bytes) -> tuple[str, bytes]:
+    """(media type, bytes) of a reference picture, small enough for the vault.
+
+    A small one is sent as it is. A larger one keeps as many pixels as fit, since
+    a restyle has to read the words in a screenshot: JPEG, or PNG when part of it
+    is see-through, because a logo on a black box comes back as a black box.
+    """
+    if len(image) <= REFERENCE_BYTES:
+        return "image/png", image
+    import io
+
+    from PIL import Image
+
+    from sparrow.memory import one_picture
+
+    with one_picture, Image.open(io.BytesIO(image)) as opened:
+        im = opened.convert("RGBA")
+        clear = im.getextrema()[3][0] < 255
+        if not clear:
+            im = im.convert("RGB")
+        out = b""
+        for edge in _EDGES:
+            im.thumbnail((edge, edge), Image.LANCZOS)
+            for quality in (None,) if clear else (90, 80):
+                buf = io.BytesIO()
+                if clear:
+                    im.save(buf, "PNG", optimize=True)
+                else:
+                    # 4:4:4: the usual halved colour smears small coloured text.
+                    # No `optimize`: Pillow fails on a very detailed picture with it.
+                    im.save(buf, "JPEG", quality=quality, subsampling=0)
+                out = buf.getvalue()
+                if len(out) <= REFERENCE_BYTES:
+                    break
+            if len(out) <= REFERENCE_BYTES:
+                break
+    return ("image/png" if clear else "image/jpeg"), out
+
+
 def generate(prompt: str, *, shape: str = "wide", quality: str = "medium",
              resolution: str = "1K", images: list[bytes] | None = None) -> bytes:
     """Text to image, or image-to-image when references are supplied.
@@ -198,8 +243,8 @@ def generate(prompt: str, *, shape: str = "wide", quality: str = "medium",
         # one call site that matters, the logo-branding path, on a live run.
         body["images"] = [
             {"type": "inline_base64", "content_base64": base64.b64encode(b).decode(),
-             "mime_type": "image/png"}
-            for b in images[:10]
+             "mime_type": mime}
+            for mime, b in map(_reference, images[:10])
         ]
     return _run("image", body)
 

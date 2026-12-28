@@ -2,6 +2,7 @@
 and every request is stamped. The break-in tests are in cloudflare/vault/test."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from PIL import Image
 
 from sparrow import eleven, gateway, preflight, providers, vault
 
@@ -86,3 +88,24 @@ def test_against_the_real_worker(monkeypatch):
     finally:
         engine.kill()
         engine.wait()
+
+
+def _picture(mode: str, size=(2400, 1500)) -> bytes:
+    """Noise, the hardest thing to make small."""
+    im = Image.frombytes(mode, size, os.urandom(size[0] * size[1] * len(mode)))
+    buf = io.BytesIO()
+    im.save(buf, "PNG", compress_level=1)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("mode, mime", [("RGB", "image/jpeg"), ("RGBA", "image/png")])
+def test_a_large_reference_is_made_small_enough_for_the_vault(mode, mime):
+    said, small = eleven._reference(_picture(mode))
+    with Image.open(io.BytesIO(small)) as im:
+        assert (said, len(small) <= eleven.REFERENCE_BYTES) == (mime, True)
+        assert im.mode == mode and im.width / im.height == pytest.approx(1.6, abs=0.01)
+
+
+def test_a_small_reference_is_sent_as_it_is():
+    logo = _picture("RGBA", (40, 40))
+    assert eleven._reference(logo) == ("image/png", logo)
