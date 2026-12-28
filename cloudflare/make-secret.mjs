@@ -36,7 +36,7 @@ function run(what, command, args, input) {
   process.exit(1);
 }
 const worker = (name, secret) => run(`Cloudflare, ${name}`, process.execPath, [wrangler, "secret", "put", name], secret);
-const onServer = (args, secret = "") => run("the server", "ssh", [server, `sudo /srv/sparrow/deploy/take-secret.sh ${args}`], secret);
+const onServer = (args, secret = "") => run("the server", "ssh", [server, `sudo bash /srv/sparrow/deploy/take-secret.sh ${args}`], secret);
 
 onServer(`${which} --check`); // refuses while a site is being built
 const secret = randomBytes(32).toString("hex");

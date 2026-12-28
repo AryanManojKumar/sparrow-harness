@@ -5,7 +5,7 @@
 | Is | the only holder of the ElevenLabs key | what answers on Sparrow's address while its server sleeps |
 | Talks to | the office, ElevenLabs (and the backup text route, if set) | visitors, the server, Azure |
 | If someone breaks into the server | they can make today's remaining pictures; they cannot read the key | they can keep the server on until the hours run out |
-| Off switch | delete `STAMP_SECRET`: nothing works from that second | `HOURS_DAY` to `0`: it never starts again |
+| Off switch | delete `STAMP_SECRET` and `STAMP_SECRET_OLD` (both hold the password): nothing works from that second | `HOURS_DAY` to `0`: it never starts again |
 
 ## How a request proves itself
 
