@@ -47,6 +47,12 @@ install_packages() {
     curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
     apt-get install -y -q nodejs
   fi
+  # Ubuntu installs its security updates by itself, soon after a start when it
+  # missed them asleep, and then restarts whatever uses them: twice in ten
+  # seconds on 2026-12-28, which would have ended a build. These take the
+  # updates at their next start instead.
+  mkdir -p /etc/needrestart/conf.d
+  echo '$nrconf{override_rc}{qr(^(sparrow-|caddy))} = 0;' > /etc/needrestart/conf.d/sparrow.conf
 }
 
 create_user() {

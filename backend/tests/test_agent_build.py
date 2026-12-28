@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -124,6 +125,14 @@ class FakeWorkshop:
     def push(self, pid, workspace):
         FakeWorkshop.pushed = workspace
 
+    kept: list[dict] = []           # the workshop's checkpoints, newest first
+
+    def checkpoints(self, pid):
+        return FakeWorkshop.kept
+
+    def info(self, pid):
+        return {"exists": True, "busy": False, "has_preview": True}
+
     def put_dossier(self, pid, text):
         FakeWorkshop.dossier = text
 
@@ -168,7 +177,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(client, "Workshop", FakeWorkshop)
     FakeWorkshop.turns, FakeWorkshop.endings, FakeWorkshop.links_found = [], [], []
     FakeWorkshop.looks, FakeWorkshop.fresh, FakeWorkshop.assets_put = [], [], []
-    FakeWorkshop.page = {}
+    FakeWorkshop.page, FakeWorkshop.kept, FakeWorkshop.pushed = {}, [], None
     run = Run("ledger", tmp_path, {})
     run.dir.mkdir(parents=True)
     run.blackboard_path.write_text(_bb().model_dump_json())
@@ -627,3 +636,60 @@ def test_the_owner_reads_checks_in_plain_words():
     assert "flourbakery.com" in line and "ΔE" not in line and "#" not in line
     assert guard.plain({"kind": "link", "where": "page", "detail": "x"}).startswith("Some links")
     assert "hero" in guard.plain({"kind": "new-kind", "where": "hero", "detail": "x"})
+
+
+# ── a build that finished while the office was not listening ────────────────
+
+def _left_behind(run, monkeypatch, began=-60.0):
+    """As Lanternfall was found: built and kept, the images made, nobody told."""
+    from sparrow import steps
+    list(agent_build.step_assets(run))
+    agent_build._BACKGROUND.pop(run.project_id)["thread"].join()
+    list(_made(run, ["hero-1", "grid-1"])(run))
+    (run.dir / steps.PENDING_ASSETS).unlink(missing_ok=True)
+    now = time.time()
+    (run.dir / agent_build.MARK).write_text(json.dumps({"started_at": now + began}))
+    FakeWorkshop.kept = [{"id": "62c3340", "at": now, "message": "Build a complete"},
+                         {"id": "367917a", "at": now + began, "message": "Imported the generated site"}]
+
+
+def test_a_finished_build_nobody_heard_of_is_not_built_again(planned, monkeypatch):
+    from sparrow import steps
+    monkeypatch.setattr(steps, "step_assets", lambda run: iter(()))
+    _left_behind(planned, monkeypatch)
+    FakeWorkshop.endings = [{"kind": "done", "checkpoint": "abc"}]
+    events = list(agent_build.step_build(planned))
+    assert FakeWorkshop.pushed is None                      # its copy was not overwritten
+    assert FakeWorkshop.looks == ["only"]                   # one look, no build
+    assert {n for n, _ in FakeWorkshop.assets_put} >= {"hero-1.png", "grid-1.png"}
+    assert events[-1].kind == "done" and (planned.dir / "studio.json").is_file()
+
+
+@pytest.mark.parametrize("why", ["nothing kept", "older", "copy changed", "finished before"])
+def test_otherwise_the_page_is_built(planned, monkeypatch, why):
+    from sparrow import steps
+    monkeypatch.setattr(steps, "step_assets", lambda run: iter(()))
+    _left_behind(planned, monkeypatch)
+    if why == "nothing kept":
+        FakeWorkshop.kept = FakeWorkshop.kept[1:]
+    elif why == "older":
+        FakeWorkshop.kept[0]["at"] -= 3600
+    elif why == "copy changed":
+        (planned.dir / "content.json").write_text("{}")
+    else:
+        (planned.dir / agent_build.MARK).write_text(
+            json.dumps({"started_at": time.time() - 60, "finished": True}))
+    FakeWorkshop.endings = [{"kind": "done", "checkpoint": "abc"}] * 2
+    list(agent_build.step_build(planned))
+    assert FakeWorkshop.pushed is not None
+    assert FakeWorkshop.turns[0].startswith("Build a complete marketing website")
+
+
+def test_a_picture_without_text_is_an_answer_not_a_failure():
+    from types import SimpleNamespace
+    from sparrow.agents.curator import _NO_TEXT, TRANSCRIBE, Curator
+    cur = Curator.__new__(Curator)
+    assert _NO_TEXT in TRANSCRIBE
+    for said, lines in (("[No text]\n", []), ("Play now\n[no text]", ["Play now", "[no text]"])):
+        cur.call = lambda **k: SimpleNamespace(text=said)
+        assert cur.transcribe(b"x") == lines

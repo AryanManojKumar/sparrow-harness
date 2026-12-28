@@ -15,9 +15,11 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import shutil
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from typing import BinaryIO, Iterator
 from urllib.parse import quote
@@ -28,6 +30,10 @@ from sparrow.workshop.store import StoreError, pack
 
 
 VISIT_MAX = 400_000_000
+# A turn's stream says something every 15 s (`app.BEAT`). Longer than this
+# without a word means the connection is dead, whatever the socket says.
+SILENCE = 60.0
+COME_BACK = 8           # tries in a row, about a minute and a half
 _PLAIN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,200}")
 
 
@@ -254,15 +260,67 @@ class Workshop:
     def turn(self, pid: str, message: str, llm_token: str,
              look: bool = True, fresh: bool = False,
              look_only: bool = False) -> Iterator[dict]:
-        """Stream one studio turn's events."""
-        with self._changing(pid), self._client(pid, None) as c:
-            with c.stream("POST", f"/projects/{_inside(pid)}/turns",
-                          json={"message": message, "llm_token": llm_token,
-                                "look": look, "fresh": fresh,
-                                "look_only": look_only}) as r:
-                if r.status_code >= 400:
-                    r.read()
-                    self._check(r)
-                for line in r.iter_lines():
-                    if line.startswith("data: "):
-                        yield json.loads(line[6:])
+        """Stream one studio turn's events.
+
+        The turn runs in the workshop whether or not anybody listens, so a
+        connection that breaks or goes silent is opened again and the events go
+        on after the last one that arrived.
+        """
+        path, name = f"/projects/{_inside(pid)}/turns", secrets.token_hex(8)
+        body = {"message": message, "llm_token": llm_token, "look": look, "fresh": fresh,
+                "look_only": look_only, "turn": name}
+        seen, tries, asked, ended = 0, 0, False, False
+        with self._changing(pid):
+            while True:
+                broke = ""
+                try:
+                    if not asked:
+                        c = self._client(pid, SILENCE)
+                        how = {"method": "POST", "url": path, "json": body}
+                    else:
+                        c = self._same_client(pid)
+                        how = {"method": "GET", "url": f"{path}/{name}", "params": {"after": seen}}
+                    with c, c.stream(**how) as r:
+                        if r.status_code >= 400:
+                            r.read()
+                            if asked and r.status_code == 404:
+                                break           # it never began, or its room is gone
+                            if not asked or r.status_code < 500:
+                                self._check(r)
+                            broke = f"{r.status_code}"
+                        else:
+                            asked, told = True, time.monotonic()
+                            for line in r.iter_lines():
+                                if self._rooms and time.monotonic() - told > 30:
+                                    told = time.monotonic()
+                                    self._rooms.used(pid)
+                                if line.startswith("data: "):
+                                    e = json.loads(line[6:])
+                                    seen, tries = seen + 1, 0
+                                    ended = ended or e.get("kind") in ("done", "error")
+                                    yield e
+                except httpx.TransportError as e:
+                    if not asked and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+                        raise
+                    asked, broke = True, type(e).__name__
+                if ended:
+                    return
+                if tries >= COME_BACK:
+                    break
+                print(f"workshop: {pid}: the turn's connection ended early "
+                      f"({broke or 'closed'}) after {seen} event(s) — asking again", flush=True)
+                time.sleep(min(2 ** tries, 20))
+                tries += 1
+            yield {"kind": "error", "text": "the connection to the workspace was lost, and "
+                                            "the turn could not be found again"}
+
+    def _same_client(self, pid: str) -> httpx.Client:
+        """To the room the turn runs in. Never opens another: a new one has only
+        the last saved copy, and the turn would go on in the old one unseen."""
+        if self._rooms:
+            room = self._rooms.current(pid)
+            if room is None or not room.url:
+                raise httpx.ConnectError("the project has no room any more")
+            return httpx.Client(base_url=room.url, timeout=httpx.Timeout(SILENCE, connect=10),
+                                headers={"authorization": f"Bearer {room.token}"})
+        return self._client(pid, SILENCE)

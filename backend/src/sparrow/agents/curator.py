@@ -185,7 +185,13 @@ table cells, badges, timestamps and code. Do not correct spelling. Do not comple
 word or sentence that is cut off — transcribe only what you can actually read, and end
 the line where the text becomes unreadable.
 
-Output the lines and nothing else."""
+Output the lines and nothing else. If there is no text in the image, output exactly:
+[no text]"""
+
+# Asked for in words: a model with nothing to say answers with nothing, and the
+# gateway takes an empty answer for a failed call — an alert for every picture
+# of a landscape (Lanternfall, 2026-12-28).
+_NO_TEXT = "[no text]"
 
 
 @dataclass
@@ -843,7 +849,8 @@ class Curator(Agent):
             system=TRANSCRIBE, user="Transcribe this image.",
             images=[base64.b64encode(image).decode()],
         )
-        return [ln.strip() for ln in res.text.splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in res.text.splitlines() if ln.strip()]
+        return [] if [ln.lower() for ln in lines] == [_NO_TEXT] else lines
 
     def check_branding(self, image: bytes, product_name: str) -> Branding:
         """Did the generated surface actually come back wearing the right name?

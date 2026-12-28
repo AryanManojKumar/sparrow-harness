@@ -40,6 +40,8 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+import httpx
+
 from sparrow import auth
 from sparrow.blackboard.schema import Blackboard
 from sparrow.memory import in_turn
@@ -524,6 +526,37 @@ def _follow_up(end: dict) -> tuple[str, str, float] | None:
             "the agent ended its turn before building — asking it to continue", 0.0)
 
 
+def _already_built(run: Run, ws) -> str | None:
+    """The checkpoint of a build that finished without this office hearing of it,
+    or None. The agent works on alone when the office stops or its connection
+    goes, and what it made is kept; building it again would pay twice.
+
+    Not when anything it was built from has changed since it began.
+    """
+    try:
+        mark = json.loads((run.dir / MARK).read_text(encoding="utf-8"))
+        began = float(mark["started_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if mark.get("finished") or (run.dir / "studio.json").is_file():
+        return None
+    for made_from in ("content.json", "directions.json", "asset-plan.json"):
+        f = run.dir / made_from
+        if f.is_file() and f.stat().st_mtime > began:
+            return None
+    from sparrow.workshop.client import WorkshopError
+    from sparrow.workshop.store import IMPORTED
+
+    try:
+        rows = ws.checkpoints(run.project_id)
+        if not rows or rows[0]["message"] == IMPORTED or rows[0]["at"] < began:
+            return None
+        said = ws.info(run.project_id)
+        return rows[0]["id"] if said["has_preview"] and not said["busy"] else None
+    except (WorkshopError, httpx.HTTPError):
+        return None
+
+
 def step_build(run: Run) -> Iterator[Event]:
     from sparrow import steps
     from sparrow.workshop.client import Workshop
@@ -531,8 +564,17 @@ def step_build(run: Run) -> Iterator[Event]:
     bb = steps._bb(run)
     if not (run.workspace / "package.json").is_file():
         raise RuntimeError("no workspace to build in — the scaffold was never copied")
-    n = stage_refs(run)
     ws = Workshop()
+    if found := _already_built(run, ws):
+        yield Event(Stage.BUILD, "progress",
+                    "the page was finished while nobody was connected — going on from it")
+        # Every picture, not only those still marked: they may all have been
+        # made since, and the page has the stand-ins it was built with.
+        stand_ins = sorted(steps.pending_assets(run) | 
+                           {a.id for a in bb.assets if a.kind.value != "logo"})
+        yield from _finish_build(run, ws, stand_ins, {"checkpoint": found})
+        return
+    n = stage_refs(run)
     # A fresh push every time BUILD runs: the pipeline only reaches BUILD before
     # the studio has taken the site over (`api._not_in_studio` refuses after).
     ws.push(run.project_id, run.workspace)
@@ -564,7 +606,11 @@ def step_build(run: Run) -> Iterator[Event]:
     if end.get("kind") == "error" or end.get("reverted") or not end.get("checkpoint"):
         raise RuntimeError("the agent did not produce a site that builds: "
                            + str(end.get("text") or end.get("reply") or "no change")[:300])
+    yield from _finish_build(run, ws, stand_ins, end)
 
+
+def _finish_build(run: Run, ws, stand_ins: list[str], end: dict) -> Iterator[Event]:
+    """The page is built: the real images go in, and the workshop takes it over."""
     if stand_ins:
         yield Event(Stage.BUILD, "progress", "waiting for the images")
         yield from collect_assets(run)
@@ -589,6 +635,7 @@ def step_build(run: Run) -> Iterator[Event]:
     # be advanced again (`api._not_in_studio` refuses a project in the studio).
     (run.dir / "studio.json").write_text(json.dumps(
         {"handed_over_at": time.time(), "workshop": ws.url}))
+    (run.dir / MARK).write_text(json.dumps({"started_at": time.time(), "finished": True}))
     yield Event(Stage.BUILD, "done", str(end.get("reply") or "site built")[:400],
                 {"changed": end.get("changed", []), "checkpoint": end.get("checkpoint")})
 

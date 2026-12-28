@@ -8,6 +8,7 @@
     PUT    /projects/{pid}/assets/{name}        save a generated image or video into public/assets
     POST   /projects/{pid}/build                next build, jailed
     POST   /projects/{pid}/turns                one studio request (SSE stream)
+    GET    /projects/{pid}/turns/{turn}         the same stream again, after event N
     GET    /projects/{pid}/pages                the built site's pages
     GET    /projects/{pid}/links                links on the built site that go nowhere
     GET    /projects/{pid}/shots?route=/        screenshots of a built page (base64 JPEG tiles)
@@ -48,8 +49,58 @@ from sparrow.workshop import files, resources, room, store
 from sparrow.workshop.config import WorkshopConfig
 
 
+# Azure's front end cuts a connection that says nothing for four minutes, and
+# tells neither end. A model call that long is ordinary: the first full build on
+# Azure (2026-12-28) finished in its room while the office waited for ever.
+BEAT = 15.0
+
+
+class _Feed:
+    """One turn's events, kept until the project's next turn, so that a listener
+    who was cut off can come back for what it missed."""
+
+    def __init__(self, turn: str, events: Iterator[dict]) -> None:
+        self.turn = turn
+        self._said: list[str] = []
+        self._over = False
+        self._new = threading.Condition()
+        threading.Thread(target=self._listen, args=(events,), daemon=True).start()
+
+    def _listen(self, events: Iterator[dict]) -> None:
+        try:
+            for e in events:
+                self._say(e)
+        except Exception as e:  # noqa: BLE001 — told to whoever listens
+            self._say({"kind": "error", "text": f"{type(e).__name__}: {e}"[:800]})
+        finally:
+            with self._new:
+                self._over = True
+                self._new.notify_all()
+
+    def _say(self, e: dict) -> None:
+        with self._new:
+            self._said.append(json.dumps(e))
+            self._new.notify_all()
+
+    def follow(self, after: int = 0) -> Iterator[str]:
+        n = max(0, after)
+        while True:
+            with self._new:
+                if len(self._said) <= n and not self._over:
+                    self._new.wait(BEAT)
+                fresh, over = self._said[n:], self._over
+            for said in fresh:
+                n += 1
+                yield f"id: {n}\ndata: {said}\n\n"
+            if over:
+                return
+            if not fresh:
+                yield ": still here\n\n"
+
+
 class TurnBody(BaseModel):
     message: str
+    turn: str = ""             # the caller's name for it, to come back to
     llm_token: str
     look: bool = True          # screenshot and polish after the change
     fresh: bool = False        # run in a new session, not the studio conversation
@@ -122,6 +173,7 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
         return p
 
     guarded = [Depends(auth)]
+    feeds: dict[str, _Feed] = {}        # each project's latest turn
 
     @app.get("/health")
     def health() -> dict:
@@ -247,17 +299,20 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
         p = held(pid)
         if not body.message.strip():
             raise HTTPException(400, "empty message")
-        try:
-            events = studio.turn(p, body.message, body.llm_token, body.look, body.fresh,
-                                 **({"look_only": True} if body.look_only else {}))
-        except studio_mod.Busy:
+        if studio.busy(pid):
             raise HTTPException(409, "a studio turn is already running")
+        feed = feeds[pid] = _Feed(body.turn, studio.turn(
+            p, body.message, body.llm_token, body.look, body.fresh,
+            **({"look_only": True} if body.look_only else {})))
+        return StreamingResponse(feed.follow(), media_type="text/event-stream")
 
-        def sse() -> Iterator[str]:
-            for e in events:
-                yield f"data: {json.dumps(e)}\n\n"
-
-        return StreamingResponse(sse(), media_type="text/event-stream")
+    @app.get("/projects/{pid}/turns/{turn}", dependencies=guarded)
+    def turn_again(pid: str, turn: str, after: int = 0) -> StreamingResponse:
+        proj(pid)
+        feed = feeds.get(pid)
+        if feed is None or feed.turn != turn:
+            raise HTTPException(404, "no such turn here")
+        return StreamingResponse(feed.follow(after), media_type="text/event-stream")
 
     @app.get("/projects/{pid}/pages", dependencies=guarded)
     def pages(pid: str) -> list[str]:

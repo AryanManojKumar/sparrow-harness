@@ -7,6 +7,7 @@ import socket
 import tarfile
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 import uvicorn
@@ -23,6 +24,7 @@ class Studio:
 
     def __init__(self, cfg):
         self.cfg, self.running = cfg, False
+        self.pauses = []            # seconds of silence before each further event
 
     def busy(self, pid):
         return self.running
@@ -32,6 +34,9 @@ class Studio:
 
     def turn(self, proj, message, token, look=True, fresh=False):
         (proj.workspace / "said.txt").write_text(message)
+        for n, pause in enumerate(self.pauses):
+            yield {"kind": "tool", "n": n}
+            time.sleep(pause)
         yield {"kind": "done", "checkpoint": store.checkpoint(proj, message)}
 
 
@@ -412,3 +417,60 @@ def test_the_azure_room_has_no_identity_and_one_caller(monkeypatch):
     box = p["template"]["containers"][0]
     assert box["resources"] == {"cpu": 2.0, "memory": "4Gi"}
     assert "hush" not in str(p["template"])
+
+
+# ── a turn whose connection goes (the first full build on Azure, 2026-12-28) ──
+
+@pytest.fixture
+def slow(world, site, monkeypatch):
+    """A room whose next turn is silent for a while between its events."""
+    from sparrow.workshop import client
+    monkeypatch.setattr(client, "time", SimpleNamespace(
+        monotonic=time.monotonic, sleep=lambda s: time.sleep(min(s, 0.05))))
+    ws = Workshop()
+    ws.push("a", site)
+    world.up[rooms.room_name("a")][1].pauses = [0, 1.5, 0]
+    asked = []
+    real = Workshop._same_client
+    monkeypatch.setattr(Workshop, "_same_client",
+                        lambda self, pid: asked.append(pid) or real(self, pid))
+    ws.asked = asked
+    return ws
+
+
+def test_a_turn_cut_off_in_silence_is_heard_to_its_end(slow, monkeypatch):
+    from sparrow.workshop import app, client
+    monkeypatch.setattr(app, "BEAT", 60.0)
+    monkeypatch.setattr(client, "SILENCE", 0.4)
+    got = list(slow.turn("a", "make it blue", "t"))
+    assert [e.get("n") for e in got] == [0, 1, 2, None]     # each once, in order
+    assert got[-1]["kind"] == "done" and slow.asked
+    assert rooms.saved("a")
+
+
+def test_a_quiet_turn_keeps_its_connection(slow, monkeypatch):
+    from sparrow.workshop import app, client
+    monkeypatch.setattr(app, "BEAT", 0.1)
+    monkeypatch.setattr(client, "SILENCE", 0.8)
+    got = list(slow.turn("a", "make it blue", "t"))
+    assert got[-1]["kind"] == "done" and len(got) == 4
+    assert not slow.asked
+
+
+def test_a_turn_whose_room_is_gone_ends_with_an_error_and_opens_no_other(slow, world, monkeypatch):
+    from sparrow.workshop import app, client
+    monkeypatch.setattr(app, "BEAT", 60.0)
+    monkeypatch.setattr(client, "SILENCE", 0.3)
+    turn = slow.turn("a", "make it blue", "t")
+    next(turn)
+    rooms._forget("a")
+    left = list(turn)
+    assert left[-1]["kind"] == "error" and "lost" in left[-1]["text"]
+    assert world.started == 1
+
+
+def test_a_second_turn_is_refused_while_one_runs(slow, world):
+    world.up[rooms.room_name("a")][1].running = True
+    with pytest.raises(WorkshopError) as e:
+        list(slow.turn("a", "again", "t"))
+    assert e.value.status == 409
