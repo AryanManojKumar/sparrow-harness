@@ -474,3 +474,11 @@ def test_a_second_turn_is_refused_while_one_runs(slow, world):
     with pytest.raises(WorkshopError) as e:
         list(slow.turn("a", "again", "t"))
     assert e.value.status == 409
+
+
+def test_a_turn_that_dies_without_a_word_is_told_at_once(slow, world, monkeypatch):
+    studio = world.up[rooms.room_name("a")][1]
+    monkeypatch.setattr(studio, "turn", lambda *a, **k: iter([{"kind": "tool", "n": 0}]))
+    got = list(slow.turn("a", "x", "t"))
+    assert got[-1]["kind"] == "error" and "stopped before" in got[-1]["text"]
+    assert not slow.asked

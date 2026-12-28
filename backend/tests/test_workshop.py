@@ -598,3 +598,47 @@ def test_a_new_workspace_starts_a_new_conversation(tmp_path):
     store.import_workspace(proj, archive)
     assert not (proj.home / "sessions").exists()
     assert (proj.home / "sessions.prev" / "x" / "studio" / "session.v4.jsonl.zstd").is_file()
+
+
+def test_a_stopped_turn_undoes_itself_only_once_everything_is_ended(tmp_path, monkeypatch):
+    """In a room, ending the agent kills every process of the site, git included."""
+    import threading
+    from sparrow.workshop import studio as studio_mod
+    st, proj, working, _ = _studio_with_a_busy_agent(tmp_path, monkeypatch)
+    order: list[str] = []
+    real = store.reset_to
+
+    def stop(pid):
+        time.sleep(0.5)
+        order.append("all ended")
+
+    monkeypatch.setattr(studio_mod.room, "name", lambda: "site-1")
+    monkeypatch.setattr(studio_mod.resources, "stop", stop)
+    monkeypatch.setattr(studio_mod.store, "reset_to",
+                        lambda p, c: (order.append("undone"), real(p, c)))
+    t = threading.Thread(target=lambda: list(st.turn(proj, "redo the hero", "tok")))
+    t.start()
+    assert working.wait(5)
+    st.cancel("site-1")
+    t.join(10)
+    assert order == ["all ended", "undone"]
+
+
+def test_the_lock_of_a_killed_git_does_not_end_all_editing(tmp_path, monkeypatch):
+    _, proj, _, _ = _studio_with_a_busy_agent(tmp_path, monkeypatch)
+    was = store.head(proj)
+    page = proj.workspace / "src/app/page.tsx"
+    page.write_text("half an edit")
+    (proj.git_dir / "index.lock").write_text("")
+    store.reset_to(proj, was)
+    assert page.read_text() == "export default 1\n"
+    assert store.changed_files(proj) == []
+
+    (proj.git_dir / "index.lock").write_text("")
+    with (tmp_path / "saved").open("w+b") as f:
+        store.save_to(proj, f)
+        f.seek(0)
+        back = store.Project("site-1", tmp_path / "elsewhere" / "site-1")
+        store.bring_back(back, f)
+    (back.workspace / "src/app/page.tsx").write_text("export default 2\n")
+    assert store.checkpoint(back, "works again")

@@ -539,13 +539,28 @@ export function StudioPanel({
   const turnRunning = turns.some((t) => t.state === "running");
   const busy = turnRunning || undoing;
   const [stopping, setStopping] = useState(false);
+  // Stop takes a second press. It stands where Send was, so a stray click, or
+  // Enter on a button that still had the focus, threw away a paid change.
+  const [askStop, setAskStop] = useState(false);
   useEffect(() => {
-    if (!turnRunning) setStopping(false);
+    if (turnRunning) return;
+    setStopping(false);
+    setAskStop(false);
   }, [turnRunning]);
+  useEffect(() => {
+    if (!askStop) return;
+    const t = setTimeout(() => setAskStop(false), 5000);
+    return () => clearTimeout(t);
+  }, [askStop]);
 
   // Ends the agent's turn now and keeps nothing it did — the turn's own stream
   // then closes with "stopped on request".
   async function stopTurn() {
+    if (!askStop) {
+      setAskStop(true);
+      return;
+    }
+    setAskStop(false);
     setStopping(true);
     try {
       await stopRun(projectId);
@@ -1075,23 +1090,28 @@ export function StudioPanel({
             className="text-sm"
           />
           {turnRunning ? (
+            // The keys keep them two buttons: as one, Send's focus passed to Stop.
             <Button
+              key="stop"
               type="button"
-              size="icon"
+              size={askStop ? "sm" : "icon"}
               variant="outline"
               onClick={stopTurn}
               disabled={stopping}
-              aria-label="Stop this change"
+              aria-label={askStop ? "Yes, stop this change" : "Stop this change"}
               title="Stop now — nothing from this change is kept"
             >
               {stopping ? (
                 <Loader2 className="size-3.5 animate-spin" />
+              ) : askStop ? (
+                "Stop it?"
               ) : (
                 <Square className="size-3 fill-current" />
               )}
             </Button>
           ) : (
             <Button
+              key="send"
               type="submit"
               size="icon"
               disabled={busy || !draft.trim() || Boolean(planned)}

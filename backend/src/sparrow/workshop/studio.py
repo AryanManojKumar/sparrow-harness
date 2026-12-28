@@ -400,6 +400,12 @@ class _Skip(Exception):
 
 
 class Studio:
+    # Held while a runtime is ended. In a room that kills every process the site
+    # has, and a stopped turn used to begin undoing itself meanwhile: its git was
+    # killed too, and left half an edit and a lock (Lanternfall, 2026-12-28). The
+    # turn closes the runtime as well before it undoes anything, so it waits here.
+    _closing = threading.RLock()
+
     def __init__(self, cfg: WorkshopConfig) -> None:
         self.cfg = cfg
         self.patch = write_patch(cfg)
@@ -434,8 +440,9 @@ class Studio:
             # already know why. `_full` also keeps the watch off the undoing.
             self._full.add(pid)
             self._cancelled.add(pid)
-        resources.stop(pid)
-        self._close(pid)
+        with self._closing:
+            resources.stop(pid)
+            self._close(pid)
         if turn:
             return
         store.sweep(store.project(self.cfg.root, pid))
@@ -479,14 +486,15 @@ class Studio:
         return proc is not None and proc.poll() is None
 
     def _close(self, pid: str) -> None:
-        live = self._live.pop(pid, None)
-        if live is not None:
-            try:
-                live.harness.close()
-            except Exception:
-                pass
-            if room.name():
-                resources.stop(pid)     # no jail to take its children with it
+        with self._closing:
+            live = self._live.pop(pid, None)
+            if live is not None:
+                try:
+                    live.harness.close()
+                except Exception:
+                    pass
+                if room.name():
+                    resources.stop(pid)     # no jail to take its children with it
 
     def _reap(self) -> None:
         while True:
@@ -712,4 +720,3 @@ class Studio:
         threading.Thread(target=work, daemon=True).start()
         while (e := q.get()) is not None:
             yield e
-

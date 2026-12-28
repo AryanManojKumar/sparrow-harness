@@ -412,6 +412,7 @@ def bring_back(proj: Project, saved: BinaryIO) -> None:
                 old.unlink(missing_ok=True)
             if new.exists():
                 new.rename(old)
+        unlock(proj)                    # it may have been saved with one
         room.lock_history(proj.git_dir)
     except (tarfile.TarError, OSError, EOFError) as e:
         raise StoreError(f"bad archive: {e}") from e
@@ -528,12 +529,20 @@ def head(proj: Project) -> str:
     return _git(proj, "rev-parse", "HEAD").strip()
 
 
+def unlock(proj: Project) -> None:
+    """Remove the lock of a git that was killed: with it there, every later
+    change to the site is refused. Only while nothing else works on the project."""
+    for name in ("index.lock", "HEAD.lock"):
+        (proj.git_dir / name).unlink(missing_ok=True)
+
+
 def reset_to(proj: Project, cid: str) -> None:
     """Make the workspace match `cid` WITHOUT recording anything.
 
     For throwing away a turn that never became a checkpoint: a change that
     broke the build was never shown to the user, so there is nothing to undo.
     """
+    unlock(proj)
     _git(proj, "clean", "-fdq")
     _git(proj, "read-tree", "-u", "--reset", cid)
 

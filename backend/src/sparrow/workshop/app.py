@@ -67,9 +67,14 @@ class _Feed:
         threading.Thread(target=self._listen, args=(events,), daemon=True).start()
 
     def _listen(self, events: Iterator[dict]) -> None:
+        ended = False
         try:
             for e in events:
+                ended = ended or e.get("kind") in ("done", "error")
                 self._say(e)
+            if not ended:               # else the office would keep asking for the end
+                self._say({"kind": "error", "text": "the workspace stopped before the "
+                                                    "change was finished"})
         except Exception as e:  # noqa: BLE001 — told to whoever listens
             self._say({"kind": "error", "text": f"{type(e).__name__}: {e}"[:800]})
         finally:
