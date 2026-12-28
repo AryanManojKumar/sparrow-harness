@@ -44,15 +44,25 @@ export default function Welcome() {
           <SparrowMark className="size-7" />
           sparrow
         </span>
-        <a href={SIGN_IN} className="welcome-signin">
-          Sign in
-        </a>
+        <nav aria-label="On this page" className="welcome-links">
+          <a href="#film">Film</a>
+          <a href="#how">How it works</a>
+          <a href="#sites">Sites</a>
+        </nav>
+        <div className="flex items-center justify-end gap-5">
+          <a href={SIGN_IN} className="welcome-signin">
+            Sign in
+          </a>
+          <Button asChild className="h-10 rounded-[0.65rem] px-4 max-sm:hidden">
+            <a href="/start">Start building</a>
+          </Button>
+        </div>
       </header>
 
       <main>
         <ScrollProgress mode="exit" className="hero">
           <div className="hero-frame">
-            <Film name="takeoff" eager once />
+            <Film name="takeoff" then="glide" eager visible={0.4} />
           </div>
           <div className="hero-copy">
             <div>
@@ -63,6 +73,17 @@ export default function Welcome() {
               <p className="hero-line">Designed around your own words, photos and facts.</p>
             </div>
             <StartBuilding />
+          </div>
+        </ScrollProgress>
+
+        <ScrollProgress mode="through" id="film" className="trailer">
+          <h2 className="sr-only">Watch Sparrow build a site</h2>
+          <div className="trailer-screen">
+            <Film
+              name="trailer"
+              visible={0.4}
+              label="A 30-second film: a lodge is described in one sentence, Sparrow plans its colours and type, builds the site, and changes a button when asked."
+            />
           </div>
         </ScrollProgress>
 

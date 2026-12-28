@@ -27,14 +27,45 @@
   text-wrap: balance;
 }
 
+/* A bar that stays: the way in is always one click away. */
 .welcome-header {
-  position: absolute;
-  inset: 0 0 auto;
+  position: fixed;
+  inset: 1.25rem 1rem auto;
   z-index: 10;
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
-  padding: 1.5rem clamp(1.5rem, 4vw, 4rem);
+  max-width: 68rem;
+  height: 3.75rem;
+  margin-inline: auto;
+  padding-inline: 1.25rem 0.625rem;
+  border: 1px solid oklch(1 0 0 / 14%);
+  border-radius: 1.1rem;
+  /* Nearly solid, no backdrop blur: that was redrawn for every frame of the
+   * film behind it, and cost the page about 10 points on Lighthouse. */
+  background: color-mix(in oklab, var(--background) 92%, transparent);
+}
+.welcome-links {
+  display: flex;
+  gap: 2rem;
+  font-size: 0.9375rem;
+}
+.welcome-links a {
+  padding-block: 0.6rem;
+  color: color-mix(in oklab, var(--foreground) 72%, transparent);
+  transition: color 200ms;
+}
+.welcome-links a:hover {
+  color: var(--foreground);
+}
+@media (max-width: 767px) {
+  .welcome-header {
+    grid-template-columns: 1fr auto;
+    padding-right: 1.25rem;
+  }
+  .welcome-links {
+    display: none;
+  }
 }
 
 .welcome a:focus-visible,
@@ -93,6 +124,17 @@
 .film video[data-ready="true"] {
   opacity: 1;
 }
+/* The next film is already moving underneath on this very frame: no fade. */
+.film video[data-over] {
+  z-index: 1;
+}
+.film video[data-over="true"] {
+  opacity: 0;
+  transition: none;
+}
+.film video:not([data-over]) {
+  transition: none;
+}
 .film-toggle {
   position: absolute;
   right: clamp(1.5rem, 4vw, 4rem);
@@ -120,8 +162,24 @@
   --focus: 50% 60%;
   position: absolute;
   inset: 21% 0 -12%;
-  overflow: hidden;
-  mask-image: linear-gradient(to bottom, transparent, black 26%, black 62%, transparent 96%);
+  --toggle-right: clamp(1.5rem, 4vw, 4rem);
+  --toggle-bottom: calc(13svh + 2rem);
+  /* The first layer keeps the pause button whole where the film fades out.
+   * Masking the film alone would too, but draws more slowly. */
+  mask-image:
+    radial-gradient(
+      circle at right calc(var(--toggle-right) + 1.375rem) bottom
+        calc(var(--toggle-bottom) + 1.375rem),
+      black 1.3rem,
+      transparent 1.4rem
+    ),
+    linear-gradient(to bottom, transparent, black 26%, black 62%, transparent 96%);
+}
+.hero-frame .film-toggle {
+  right: var(--toggle-right);
+  bottom: var(--toggle-bottom);
+  /* Inside the button, or the mask would hide the focus ring. */
+  outline-offset: -4px;
 }
 .hero-copy {
   position: absolute;
@@ -132,6 +190,11 @@
   justify-content: space-between;
   padding: clamp(6.5rem, 15svh, 9rem) 1.5rem clamp(4rem, 15svh, 9rem);
   text-align: center;
+  /* It lies over the pause button. */
+  pointer-events: none;
+}
+.hero-copy :is(h1, p, a) {
+  pointer-events: auto;
 }
 .hero-title {
   font-size: clamp(2.4rem, 4.9vw, 5.75rem);
@@ -141,6 +204,36 @@
   color: color-mix(in oklab, var(--foreground) 80%, transparent);
   font-size: clamp(1.0625rem, 1.3vw, 1.3rem);
   text-wrap: balance;
+}
+
+/* ── the film ─────────────────────────────────────────────────────────── */
+
+.trailer {
+  padding: 9rem clamp(1rem, 4vw, 4rem) 6rem;
+  perspective: 1800px;
+  scroll-margin-top: -3rem;
+  /* The glow under the screen; as a blurred shadow it was slow to draw. */
+  background: radial-gradient(
+    ellipse 50% 30% at 50% 70%,
+    color-mix(in oklab, var(--shade) 60%, transparent),
+    transparent
+  );
+}
+.trailer-screen {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  /* Not drawn until it is near the screen. */
+  content-visibility: auto;
+  /* Whole on screen, under the bar. */
+  max-width: min(80rem, 132svh);
+  margin-inline: auto;
+  overflow: hidden;
+  border-radius: clamp(0.75rem, 1.4vw, 1.25rem);
+  box-shadow: 0 0 0 1px oklch(1 0 0 / 14%);
+}
+.trailer-screen .film-toggle {
+  right: 1rem;
+  bottom: 1rem;
 }
 
 /* ── the page coming together ─────────────────────────────────────────── */
@@ -318,10 +411,16 @@
     opacity: calc(1 - var(--p) * 1.7);
   }
 
+  /* Leans back as it arrives, upright by the time it fills the screen. */
+  .trailer-screen {
+    --lean: calc(1 - clamp(0, var(--p) / 0.42, 1));
+    transform: rotateX(calc(var(--lean) * 22deg)) scale(calc(1 - var(--lean) * 0.1));
+  }
+
   .assembly {
     height: 420vh;
-    /* Its loose parts float high; this keeps them out of the opening. */
-    margin-top: 24vh;
+    /* Its loose parts float high; this keeps them clear of the film. */
+    margin-top: 14vh;
   }
   .assembly-view {
     position: sticky;

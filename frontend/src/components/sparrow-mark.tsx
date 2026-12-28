@@ -14,22 +14,9 @@ export function SparrowMark({ className }: { className?: string }) {
       className={cn("text-foreground", className)}
       aria-hidden="true"
     >
-      {/* tail */}
-      <path d="M10 40 L22 34 L22 40 Z" fill="currentColor" />
-      {/* body */}
-      <ellipse cx="34" cy="36" rx="16" ry="12" fill="currentColor" />
-      {/* head */}
-      <circle cx="47" cy="24" r="9" fill="currentColor" />
-      {/* beak */}
-      <path d="M55 23 L61 25 L55 27 Z" fill="currentColor" />
-      {/* eye */}
-      <circle cx="49" cy="22" r="1.5" className="fill-background" />
-      {/* legs */}
       <path
-        d="M28 47 L26 54 M34 48 L34 55"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
+        d="M6.47 9.39C15.59 13.41 24.77 17.91 32.43 22.21Q35.74 24.10 37.32 27.29L40.42 33.13A8.99 8.99 0 0 1 56.13 32.90L62 36.20L56.98 39.87C55.28 43.12 51.52 46.85 46.37 49.17C34.26 54.61 16.41 51.80 2 50.45C10.49 48.86 18.94 46.06 26.01 41.45C16.97 29.43 10.98 19.24 6.47 9.39Z"
+        fill="currentColor"
       />
     </svg>
   );
