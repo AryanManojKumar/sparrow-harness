@@ -32,6 +32,9 @@ class Studio:
     def forget(self, pid):
         pass
 
+    def restore(self, proj, cid=None):
+        return store.undo(proj) if cid is None else store.restore(proj, cid, f"Restored {cid}")
+
     def turn(self, proj, message, token, look=True, fresh=False):
         (proj.workspace / "said.txt").write_text(message)
         for n, pause in enumerate(self.pauses):

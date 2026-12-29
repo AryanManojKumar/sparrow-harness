@@ -250,11 +250,11 @@ class Workshop:
             return self._check(c.get(f"/projects/{_inside(pid)}/checkpoints")).json()
 
     def undo(self, pid: str) -> dict:
-        with self._changing(pid), self._client(pid) as c:
+        with self._changing(pid), self._client(pid, 400) as c:     # it builds the site
             return self._check(c.post(f"/projects/{_inside(pid)}/undo")).json()
 
     def restore(self, pid: str, cid: str) -> dict:
-        with self._changing(pid), self._client(pid) as c:
+        with self._changing(pid), self._client(pid, 400) as c:
             return self._check(c.post(f"/projects/{_inside(pid)}/restore/{_inside(cid)}")).json()
 
     def turn(self, pid: str, message: str, llm_token: str,

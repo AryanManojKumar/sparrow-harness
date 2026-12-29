@@ -560,7 +560,7 @@ export type StudioEvent =
       reverted: boolean;
       seconds: number;
     }
-  | { kind: "error"; text: string };
+  | { kind: "error"; text: string; stopped?: boolean };
 
 export type StudioSuggestion = {
   label: string;

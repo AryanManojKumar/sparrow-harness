@@ -82,7 +82,7 @@ type Turn = {
   message: string;
   log: Entry[];
   todos: Todo[];
-  state: "running" | "done" | "reverted" | "error";
+  state: "running" | "done" | "undone" | "reverted" | "stopped" | "error";
   startedAt: number;
   seconds?: number;
   reply?: string;
@@ -554,7 +554,7 @@ export function StudioPanel({
   }, [askStop]);
 
   // Ends the agent's turn now and keeps nothing it did — the turn's own stream
-  // then closes with "stopped on request".
+  // then closes as "Stopped".
   async function stopTurn() {
     if (!askStop) {
       setAskStop(true);
@@ -683,7 +683,7 @@ export function StudioPanel({
         }
         if (e.kind === "error") {
           ended = true;
-          patchLast((t) => ({ ...t, state: "error", reply: e.text }));
+          patchLast((t) => ({ ...t, state: e.stopped ? "stopped" : "error", reply: e.text }));
           return;
         }
         patchLast((t) => apply(t, e));
@@ -729,7 +729,7 @@ export function StudioPanel({
           message: "Undo",
           log: [],
           todos: [],
-          state: "done",
+          state: "undone",
           startedAt: Date.now(),
           reply: "Put the site back the way it was before the last change.",
         },
@@ -898,6 +898,16 @@ export function StudioPanel({
                               · {t.seconds}s
                             </span>
                           )}
+                        </>
+                      ) : t.state === "undone" ? (
+                        <>
+                          <RotateCcw className="size-3.5 text-muted-foreground" />
+                          <span>Undone</span>
+                        </>
+                      ) : t.state === "stopped" ? (
+                        <>
+                          <Square className="size-3 fill-current text-muted-foreground" />
+                          <span>Stopped</span>
                         </>
                       ) : t.state === "done" ? (
                         <span className="text-muted-foreground">No change needed</span>

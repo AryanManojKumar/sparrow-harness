@@ -356,23 +356,23 @@ def create_app(cfg: WorkshopConfig | None = None, studio: Any = None) -> FastAPI
     def checkpoints(pid: str) -> list[dict]:
         return store.checkpoints(held(pid))
 
-    def _restore(pid: str, fn) -> dict:
+    def _restore(pid: str, to: str | None = None) -> dict:
         p = held(pid)
-        if studio.busy(pid):
-            raise HTTPException(409, "a studio turn is running")
         try:
-            cid = fn(p)
+            cid = studio.restore(p, to)
+        except studio_mod.Busy:
+            raise HTTPException(409, "a studio turn is running")
         except store.StoreError as e:
             raise HTTPException(400, str(e))
         return {"checkpoint": cid, "checkpoints": store.checkpoints(p, limit=5)}
 
     @app.post("/projects/{pid}/undo", dependencies=guarded)
     def undo(pid: str) -> dict:
-        return _restore(pid, store.undo)
+        return _restore(pid)
 
     @app.post("/projects/{pid}/restore/{cid}", dependencies=guarded)
     def restore(pid: str, cid: str) -> dict:
-        return _restore(pid, lambda p: store.restore(p, cid, f"Restored {cid}"))
+        return _restore(pid, cid)
 
     @app.api_route("/projects/{pid}/preview/{path:path}", methods=["GET", "HEAD"],
                    dependencies=guarded)

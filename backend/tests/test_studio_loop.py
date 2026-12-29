@@ -339,3 +339,61 @@ def test_a_new_import_starts_with_a_clean_slate(tmp_path):
     store.import_workspace(proj, store.pack(ws))
     assert studio.history(proj) == ""
     assert (proj.dir / "turns.prev.jsonl").is_file(), "kept beside it for debugging"
+
+
+def _two_versions(tmp_path, monkeypatch, fails=()):
+    """A site with a second version, and a build that writes `out` from the page."""
+    from sparrow.workshop.app import create_app
+    from fastapi.testclient import TestClient
+    cfg = WorkshopConfig(root=tmp_path / "root", token="t" * 32, deps=tmp_path,
+                         node=tmp_path, llm_url="http://office/llm/v1")
+    proj = _project(tmp_path)
+    seen: list[bool] = []
+
+    def build(cfg, p):
+        seen.append(s.busy(p.pid))
+        text = (p.workspace / "src/app/page.tsx").read_text()
+        if text in fails:
+            return {"ok": False, "seconds": 0, "log": "Type error: x"}
+        p.export.mkdir(exist_ok=True)
+        (p.export / "index.html").write_text(text)
+        return {"ok": True, "seconds": 0, "log": ""}
+
+    monkeypatch.setattr(studio, "build", build)
+    s = object.__new__(studio.Studio)
+    s.cfg, s._live, s._locks, s._guard = cfg, {}, {}, studio.threading.Lock()
+    s._cancelled, s._full = set(), set()
+    (proj.workspace / "src/app/page.tsx").write_text("home v2\n")
+    store.checkpoint(proj, "Second")
+    build(cfg, proj)
+    seen.clear()
+    client = TestClient(create_app(cfg, studio=s), headers={"authorization": "Bearer " + "t" * 32})
+    return s, proj, client, seen
+
+
+@pytest.mark.parametrize("how", ["undo", "restore"])
+def test_going_back_also_changes_the_built_page(tmp_path, monkeypatch, how):
+    _, proj, client, seen = _two_versions(tmp_path, monkeypatch)
+    first = store.checkpoints(proj)[-1]["id"]
+    r = client.post("/projects/site-1/" + ("undo" if how == "undo" else f"restore/{first}"))
+    assert r.status_code == 200 and r.json()["checkpoint"]
+    assert (proj.export / "index.html").read_text() == "home v1\n"
+    assert seen == [True], "no change may start while the page is built"
+
+
+def test_a_version_that_does_not_build_is_not_gone_back_to(tmp_path, monkeypatch):
+    s, proj, client, _ = _two_versions(tmp_path, monkeypatch, fails=("home v1\n",))
+    was = store.checkpoints(proj)
+    r = client.post("/projects/site-1/undo")
+    assert r.status_code == 400 and "left as it was" in r.text
+    assert store.checkpoints(proj) == was
+    assert (proj.workspace / "src/app/page.tsx").read_text() == "home v2\n"
+    assert (proj.export / "index.html").read_text() == "home v2\n"
+    assert not s.busy("site-1")
+
+
+def test_an_undo_waits_for_a_running_change(tmp_path, monkeypatch):
+    s, proj, client, _ = _two_versions(tmp_path, monkeypatch)
+    with s._lock("site-1"):
+        assert client.post("/projects/site-1/undo").status_code == 409
+    assert len(store.checkpoints(proj)) == 2

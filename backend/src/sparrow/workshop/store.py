@@ -573,6 +573,12 @@ def squash_since(proj: Project, base: str, message: str) -> str | None:
     return checkpoint(proj, message)
 
 
+def drop_since(proj: Project, base: str) -> None:
+    """Forget every checkpoint after `base` and put its files back."""
+    _git(proj, "reset", "-q", "--soft", base)
+    reset_to(proj, base)
+
+
 def undo(proj: Project) -> str | None:
     """Restore the checkpoint before the latest one."""
     rows = checkpoints(proj, limit=2)

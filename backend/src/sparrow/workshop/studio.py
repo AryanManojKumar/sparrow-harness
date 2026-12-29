@@ -644,6 +644,34 @@ class Studio:
                 "reverted": False, "screenshots": len(shots),
                 "seconds": round(time.time() - t0, 1)}
 
+    def restore(self, proj: store.Project, cid: str | None = None) -> str | None:
+        """Go back to checkpoint `cid`, or to the one before the latest, and build it.
+
+        The history does not hold the built pages. Without the build the files
+        went back and the preview, and the kept copy, still showed the undone
+        change (Lanternfall, 2026-12-29). A version that does not build is not
+        gone back to: the site stays as it was.
+        """
+        lock = self._lock(proj.pid)
+        if not lock.acquire(False):
+            raise Busy(proj.pid)
+        try:
+            self._cancelled.discard(proj.pid)
+            base = store.head(proj)
+            done = (store.undo(proj) if cid is None
+                    else store.restore(proj, cid, f"Restored {cid}"))
+            if build(self.cfg, proj)["ok"]:
+                return done
+            store.drop_since(proj, base)
+            if proj.pid in self._full:
+                store.sweep(proj)
+            build(self.cfg, proj)
+            raise store.StoreError("that version could not be built, so your site was left as it was")
+        finally:
+            self._cancelled.discard(proj.pid)
+            self._full.discard(proj.pid)
+            lock.release()
+
     def turn(self, proj: store.Project, message: str, token: str,
              look_after: bool = True, fresh: bool = False,
              look_only: bool = False) -> Iterator[dict]:
@@ -702,7 +730,7 @@ class Studio:
                            "this change filled the site's disk space, so it was stopped and "
                            "undone. Your site is as it was"} if full else
                           {"kind": "error", "stopped": True,
-                           "text": "stopped on request — nothing from this turn was kept"})
+                           "text": "Nothing from this change was kept."})
                 elif isinstance(e, ModelUnavailable):
                     # The runtime is fine; only the model was not reachable. Keep it warm.
                     q.put({"kind": "error", "text": str(e)})
