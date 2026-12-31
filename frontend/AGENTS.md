@@ -253,7 +253,7 @@ Traps that already cost points — each fix is in place and commented where it l
 | Two branches rendering a `<div>` in one slot | CLS 0.038 | Key sibling branches so React replaces, not morphs |
 | Content arriving late above other content | CLS 0.01–0.04 | Late content goes below everything, or its slot exists at a fixed size from first paint |
 | `motion` for one fade | home mobile LCP | No animation library on first load |
-| Live SVG `feTurbulence` on phones | 10 s blocked, home mobile 56 | No live filters under 768px |
+| Live SVG `feTurbulence` | phones: 10 s blocked, home mobile 56; desktop: ~190 ms of graphics work per first visit | No live filters; save the result as a picture (`src/app/clouds.webp`) |
 | Big post-fetch updates as urgent state | 84–240 ms blocks | Transitions; the workspace's first commit is the shell |
 | All panels in the first download | one unsliceable commit | `lazy-panels.tsx`, each placeholder filling its box |
 | Font variable pointing at itself | everything in Times New Roman | Fonts only via `next/font`; preload only the headline face |

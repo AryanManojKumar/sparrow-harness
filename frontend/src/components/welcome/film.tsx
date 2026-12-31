@@ -13,6 +13,11 @@ function fileOf(name: string): string {
 /** Seconds before the end of a film at which the one after it is fetched. */
 const FETCH_NEXT_AT = 3;
 
+/** How long after the page has loaded the first film may start, in ms. Started
+ *  at once, it landed on the browser's first drawing of the page, and the two
+ *  together held the page still for about a third longer. */
+const SETTLE_MS = 1000;
+
 /**
  * A silent film. The still is what the page loads and is measured on; the
  * film is fetched only after the page has finished loading and only when
@@ -77,10 +82,14 @@ export function Film({
       },
       { threshold: visible }
     );
-    const start = () => seen.observe(video);
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    const start = () => {
+      settle = setTimeout(() => seen.observe(video), SETTLE_MS);
+    };
     if (document.readyState === "complete") start();
     else window.addEventListener("load", start, { once: true });
     return () => {
+      clearTimeout(settle);
       seen.disconnect();
       window.removeEventListener("load", start);
     };
@@ -109,7 +118,10 @@ export function Film({
           alt={label ?? ""}
           fill
           sizes="100vw"
-          preload={eager}
+          // The page's largest picture: `preload` alone fetched it at low
+          // priority, behind the scripts.
+          loading={eager ? "eager" : "lazy"}
+          fetchPriority={eager ? "high" : undefined}
           className="film-still"
         />
         {then && (

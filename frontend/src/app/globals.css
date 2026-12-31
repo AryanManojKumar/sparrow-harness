@@ -74,7 +74,7 @@
 }
 
 /* Backdrop. Base near-black, plus a broad colour wash at the top that the
- * SVG cloud layer (components/cloud-field.tsx) sits inside — the wash gives
+ * cloud layer (`.console-clouds`) sits inside — the wash gives
  * the clouds something to be lit by, the noise gives them shape. */
 .console-sky {
   position: relative;
@@ -94,29 +94,26 @@
   z-index: -3;
   opacity: 0.85;
   /* Parallax offset, written by components/pointer-glow.tsx. Translate only,
-   * on its own compositor layer, so moving it never re-runs the filter. */
+   * on its own compositor layer, so moving it never repaints. */
   transform: translate3d(var(--parallax-x, 0px), var(--parallax-y, 0px), 0);
   will-change: transform;
   contain: layout paint;
 }
 
-/* No `mix-blend-mode: screen` here, and no animation on the svg.
+/* A picture, not a live filter. The clouds were two `feTurbulence` filters,
+ * worked out again on every visit for a result that never changed; that was
+ * about 190 ms of graphics work on a desktop. clouds.webp is that same drawing
+ * saved once (the filters are in git history, components/cloud-field.tsx),
+ * within 4 of 255 levels of the original everywhere. No blend mode either: it
+ * makes the compositor redraw the whole screen for every frame.
  *
- * Both were costing a frame budget the page did not have. Screen-blending a
- * fixed, full-viewport layer makes the compositor read the backdrop back and
- * re-blend it on every frame — it cannot fast-path a blended layer. And the
- * svg under it is two `feTurbulence` filters; a filter result is rasterised
- * once and cached, but only while the filtered element's geometry holds
- * still, so animating `scale` on it threw that cache away 60 times a second
- * and re-ran fractal noise over the whole viewport each time. Together they
- * pinned a core for as long as the tab was open.
- *
- * The clouds now rasterise once and ride the compositor on a translate. The
- * drift they used to get from `scale` comes from the parallax instead. */
-
-/* The sky breathing, moved off the filtered element and onto the wrapper's
- * own opacity — compositor-only, and it never touches the filter. */
-.console-clouds > svg {
+ * The sky breathes through opacity, and the drift comes from the parallax;
+ * both stay on the compositor. */
+.console-clouds::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: url("./clouds.webp") 0 0 / 100% 100% no-repeat;
   animation: cloud-breathe 48s ease-in-out infinite;
 }
 
@@ -150,12 +147,9 @@
   );
 }
 
-/* Phones: the fractal-noise clouds are the single most expensive thing the
- * console draws — measured at ~10 s of blocked main thread on Lighthouse's
- * throttled mobile CPU, taking the home score from 100 (desktop) to 56. The
- * `console-sky` wash underneath already carries the colour; the clouds only
- * add texture a phone screen barely shows. `display: none` means the filter
- * is never rasterised at all. */
+/* Phones: no clouds. The `console-sky` wash underneath already carries the
+ * colour; the clouds only add texture a phone screen barely shows, and with
+ * `display: none` their picture is never downloaded. */
 @media (max-width: 767px) {
   .console-clouds,
   .console-glow {
@@ -172,7 +166,7 @@
   .console-clouds {
     transform: none;
   }
-  .console-clouds > svg {
+  .console-clouds::before {
     animation: none;
   }
   .console-glow {
