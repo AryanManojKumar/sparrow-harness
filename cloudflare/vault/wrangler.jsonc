@@ -13,6 +13,12 @@
     "DAILY_IMAGES": "200",
     "DAILY_VIDEOS": "20",
     "DAILY_TEXT_CALLS": "1000",
+    // The guest door, /guest. Shut unless the secret GUEST_PASSWORD is set, and after this time.
+    "GUEST_UNTIL": "2026-12-31T17:43:00Z",
+    "DAILY_GUEST_IMAGES": "50",
+    "DAILY_GUEST_BANANAS": "50",
+    "DAILY_GUEST_SOUNDS": "100",
+    "DAILY_GUEST_MUSIC": "3",
     "IMAGE_MODELS": "gpt-image-2",
     "VIDEO_MODELS": "veo-3.1-generate-001",
     // Backup text route. Empty: the vault refuses text calls.

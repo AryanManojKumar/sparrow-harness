@@ -19,6 +19,12 @@ The vault then accepts only four kinds of request, passes on only the fields it 
 the models listed, and only up to `DAILY_IMAGES` / `DAILY_VIDEOS` / `DAILY_TEXT_CALLS` in any 24
 hours. Answers carry no account details.
 
+A guest can be given pictures and sound effects without being given the office's
+password: `/guest` is an API with a password and daily numbers (`DAILY_GUEST_…`) of its own, and
+opening it in a browser shows how to use it. It is shut unless the
+secret `GUEST_PASSWORD` (32 characters or more) is set, and after the time in `GUEST_UNTIL`; `npx wrangler secret delete
+GUEST_PASSWORD` shuts it again. The password is sent with each request, unlike the office's.
+
 ## First time
 
 You need: a Cloudflare account with two-step login, the domain on it, and the server.

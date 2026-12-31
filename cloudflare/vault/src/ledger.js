@@ -14,4 +14,8 @@ export class Ledger extends DurableObject {
   refund(...a) { return this.book.refund(...a); }
   remember(...a) { return this.book.remember(...a); }
   knows(...a) { return this.book.knows(...a); }
+  begin(...a) { return this.book.begin(...a); }
+  keep(...a) { return this.book.keep(...a); }
+  drop(...a) { return this.book.drop(...a); }
+  file(...a) { return this.book.file(...a); }
 }

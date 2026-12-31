@@ -67,6 +67,12 @@ export async function check(request, env, nowSeconds) {
 
 /** The body, or null if it is too big or is not the one that was stamped. */
 export async function readBody(request, bodyHash, limit) {
+  const all = await readUpTo(request, limit);
+  return all && (await sha256(all)) === bodyHash ? all : null;
+}
+
+/** The body, or null if it is too big. */
+export async function readUpTo(request, limit) {
   const chunks = [];
   let size = 0;
   if (request.body) {
@@ -88,5 +94,5 @@ export async function readBody(request, bodyHash, limit) {
     all.set(c, at);
     at += c.byteLength;
   }
-  return (await sha256(all)) === bodyHash ? all : null;
+  return all;
 }

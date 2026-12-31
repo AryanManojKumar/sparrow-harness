@@ -18,7 +18,7 @@ let env, sent, reply;
 beforeEach(() => {
   const db = new DatabaseSync(":memory:");
   const book = new Book({
-    exec: (q, ...a) => (/^SELECT/.test(q) ? db.prepare(q).all(...a) : (db.prepare(q).run(...a), [])),
+    exec: (q, ...args) => ((a) => /^SELECT/.test(q) ? db.prepare(q).all(...a) : (db.prepare(q).run(...a), []))(args.map((x) => (x instanceof ArrayBuffer ? new Uint8Array(x) : x))),
   });
   env = {
     STAMP_SECRET: SECRET, ELEVENLABS_API_KEY: KEY, BACKUP_LLM_KEY: TEXT_KEY,
@@ -221,4 +221,172 @@ test("a missing or short secret closes the vault", async () => {
     env.STAMP_SECRET = s;
     assert.equal((await go("POST", "/image", loaf, { secret: s || "x" })).status, 503);
   }
+});
+
+const GUEST = "guest-password-of-more-than-32-chars";
+const visit = (method, path, body, password = GUEST) =>
+  vault.fetch(new Request("https://vault.example" + path, {
+    method, body: body && JSON.stringify(body),
+    headers: password ? { authorization: `Bearer ${password}` } : {},
+  }), env);
+const openDoor = () => Object.assign(env, { GUEST_PASSWORD: GUEST, GUEST_UNTIL: "2999-01-01T00:00:00Z", DAILY_GUEST_IMAGES: "2",
+  DAILY_GUEST_BANANAS: "1", DAILY_GUEST_SOUNDS: "2", DAILY_GUEST_MUSIC: "1" });
+
+test("the guest door is shut without a real password", async () => {
+  for (const p of [undefined, "", "short"]) {
+    Object.assign(env, { GUEST_PASSWORD: p, GUEST_UNTIL: "2999-01-01T00:00:00Z", DAILY_GUEST_IMAGES: "2" });
+    assert.equal((await visit("GET", "/guest")).status, 401);
+    assert.equal((await visit("POST", "/guest/image", { prompt: "a cat" }, p)).status, 401);
+  }
+  assert.equal(sent.length, 0);
+});
+
+test("the guest door closes by itself at its time", async () => {
+  for (const until of ["2020-01-01T00:00:00Z", "", "soon", undefined]) {
+    openDoor();
+    env.GUEST_UNTIL = until;
+    assert.equal((await visit("GET", "/guest")).status, 401, String(until));
+    assert.equal((await visit("POST", "/guest/image", { prompt: "a cat" })).status, 401, String(until));
+    assert.equal((await visit("POST", "/guest/sound", { prompt: "a cat" })).status, 401, String(until));
+  }
+  assert.equal(sent.length, 0);
+});
+
+test("a wrong guest password makes nothing, and the right one opens only the guest's own paths", async () => {
+  openDoor();
+  for (const p of ["", "x", GUEST + "x", GUEST.slice(1), SECRET]) {
+    assert.equal((await visit("POST", "/guest/image", { prompt: "a cat" }, p)).status, 401);
+  }
+  for (const [m, p] of [["POST", "/image"], ["POST", "/video"], ["POST", "/text/chat/completions"], ["GET", "/image/job_1"]]) {
+    assert.equal((await visit(m, p, m === "POST" ? loaf : undefined)).status, 401, p);
+  }
+  for (const p of ["/guest/video", "/guest/image/job_1", "/guest/text/chat/completions", "/guest/"]) {
+    assert.equal((await visit("POST", p, loaf)).status, 404, p);
+  }
+  assert.equal(sent.length, 0);
+});
+
+test("a guest chooses the words and the shape, not the cost", async () => {
+  openDoor();
+  const res = await visit("POST", "/guest/image", { prompt: "a cat", aspect_ratio: "2:3",
+    resolution: "2K", model_id: "dearest", images: [1] });
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(sent[0].init.body), { model_id: "gpt-image-2", prompt: "a cat",
+    aspect_ratio: "2:3", quality: "low", resolution: "1K" });
+  assert.equal((await visit("POST", "/guest/image", { prompt: "a cat", aspect_ratio: "9:1" })).status, 400);
+  assert.equal((await visit("POST", "/guest/image", {})).status, 400);
+  assert.equal((await visit("POST", "/guest/image", { prompt: "a cat", quality: "high" })).status, 400);
+  assert.equal((await visit("POST", "/guest/image", { prompt: "x".repeat(200_000) })).status, 400);
+});
+
+test("the guest and the office have separate numbers and separate pictures", async () => {
+  openDoor();
+  const all = await Promise.all(Array.from({ length: 6 }, () => visit("POST", "/guest/image", { prompt: "a cat" })));
+  assert.equal(all.filter((r) => r.status === 200).length, 2);
+  assert.equal(all.filter((r) => r.status === 429).length, 4);
+  assert.equal((await go("GET", "/image/job_1")).status, 404);
+  assert.equal((await visit("GET", "/guest/image/job_1")).status, 200);
+  reply = () => Response.json({ id: "job_2", status: "pending" });
+  for (let i = 0; i < 3; i++) assert.equal((await go("POST", "/image", loaf)).status, 200);
+  assert.equal((await visit("GET", "/guest/image/job_2")).status, 404);
+});
+
+test("the guest's two models have separate numbers, and Sparrow's door keeps its own list", async () => {
+  openDoor();
+  const banana = { prompt: "a cat", model: "nano-banana-2" };
+  assert.equal((await visit("POST", "/guest/image", banana)).status, 200);
+  assert.deepEqual(JSON.parse(sent[0].init.body), { model_id: "gemini-3.1-flash-image", prompt: "a cat",
+    aspect_ratio: "1:1", resolution: "1K" });
+  assert.equal((await visit("GET", "/guest/image/job_1")).status, 200);
+  assert.equal((await visit("POST", "/guest/image", banana)).status, 429);
+  for (let i = 0; i < 2; i++) assert.equal((await visit("POST", "/guest/image", { prompt: "a cat" })).status, 200);
+  assert.equal((await visit("POST", "/guest/image", { prompt: "a cat" })).status, 429);
+  assert.equal((await visit("POST", "/guest/image", { prompt: "a cat", model: "gemini-3-pro-image" })).status, 400);
+  assert.equal((await go("POST", "/image", { ...loaf, model_id: "gemini-3.1-flash-image" })).status, 400);
+});
+
+test("a guest gets a sound as a file, short and counted", async () => {
+  openDoor();
+  reply = () => new Response("mp3 bytes", { headers: { "content-type": "audio/mpeg", "request-id": "private" } });
+  const res = await visit("POST", "/guest/sound", { prompt: "coin pickup", seconds: 1, loop: "yes", model_id: "x" });
+  assert.equal(await res.text(), "mp3 bytes");
+  assert.equal(res.headers.get("content-type"), "audio/mpeg");
+  assert.equal(res.headers.get("request-id"), null);
+  assert.equal(sent[0].url, "https://api.elevenlabs.io/v1/sound-generation");
+  assert.deepEqual(JSON.parse(sent[0].init.body), { model_id: "eleven_text_to_sound_v3", text: "coin pickup",
+    duration_seconds: 1, loop: false });
+  assert.equal((await visit("POST", "/guest/music", { prompt: "calm cave", seconds: 20 })).status, 200);
+  assert.equal(sent[1].url, "https://api.elevenlabs.io/v1/music");
+  assert.equal(JSON.parse(sent[1].init.body).music_length_ms, 20000);
+  assert.equal((await visit("POST", "/guest/music", { prompt: "calm cave" })).status, 429);
+  for (const bad of [{ prompt: "x", seconds: 11 }, { prompt: "x", seconds: "5" }, { prompt: "x", seconds: 0 },
+    { prompt: " " }, {}, null, { prompt: "x".repeat(2001) }]) {
+    assert.equal((await visit("POST", "/guest/sound", bad ?? [])).status, 400, JSON.stringify(bad)?.slice(0, 40));
+  }
+  assert.equal((await visit("POST", "/guest/sound", { prompt: "x" }, "wrong")).status, 401);
+  reply = () => Response.json({ detail: "missing permission" }, { status: 401 });
+  for (let i = 0; i < 3; i++) assert.equal((await visit("POST", "/guest/sound", { prompt: "x" })).status, 502);
+  reply = () => new Response("mp3");
+  assert.equal((await visit("POST", "/guest/sound", { prompt: "x" })).status, 200);
+  assert.equal((await visit("POST", "/guest/sound", { prompt: "x" })).status, 429);
+});
+
+test("a sound that was lost on the way is sent again, not made again", async () => {
+  openDoor();
+  let done;
+  reply = () => new Promise((r) => { done = () => r(new Response("mp3 one")); });
+  const ask = { id: "coin-1", prompt: "coin", seconds: 1 };
+  const kept = [];
+  const first = vault.fetch(new Request("https://vault.example/guest/sound", { method: "POST",
+    body: JSON.stringify(ask), headers: { authorization: `Bearer ${GUEST}` } }), env, { waitUntil: (p) => kept.push(p) });
+  while (!done) await new Promise((r) => setTimeout(r, 1));
+  assert.equal((await visit("POST", "/guest/sound", ask)).status, 409);
+  assert.equal((await visit("GET", "/guest/sound/coin-1")).status, 404);
+  done();
+  const res = await first;
+  assert.equal(res.headers.get("x-sound-id"), "coin-1");
+  assert.equal(kept.length, 1);
+  for (let i = 0; i < 5; i++) {
+    assert.equal(await (await visit("POST", "/guest/sound", ask)).text(), "mp3 one");
+    assert.equal(await (await visit("GET", "/guest/sound/coin-1")).text(), "mp3 one");
+  }
+  assert.equal(sent.length, 1);
+  assert.equal((await visit("GET", "/guest/sound/coin-1", undefined, "wrong")).status, 401);
+  assert.equal((await visit("POST", "/guest/sound", { ...ask, id: "../x" })).status, 400);
+  reply = () => new Response("mp3 two");
+  assert.equal((await visit("POST", "/guest/sound", { ...ask, id: "coin-2" })).status, 200);
+  assert.equal((await visit("POST", "/guest/sound", { ...ask, id: "coin-3" })).status, 429);
+  assert.equal(await (await visit("GET", "/guest/sound/coin-1")).text(), "mp3 one");
+});
+
+test("a sound that failed may be asked for again with the same id", async () => {
+  openDoor();
+  reply = () => Response.json({}, { status: 422 });
+  assert.equal((await visit("POST", "/guest/sound", { id: "a", prompt: "x" })).status, 422);
+  reply = () => new Response("mp3");
+  assert.equal((await visit("POST", "/guest/sound", { id: "a", prompt: "x" })).status, 200);
+});
+
+test("half a sound is an error, not a sound", async () => {
+  openDoor();
+  let n = 0;
+  reply = () => new Response(new ReadableStream({
+    pull(c) { n++ ? c.error(new Error("connection lost")) : c.enqueue(enc.encode("half")); },
+  }));
+  assert.equal((await visit("POST", "/guest/sound", { prompt: "x" })).status, 502);
+});
+
+test("the guest's instructions hold no secret", async () => {
+  openDoor();
+  const res = await visit("GET", "/guest", undefined, "");
+  const said = await res.text();
+  assert.equal(res.status, 200);
+  assert.ok(said.includes("https://vault.example/guest/image") && said.includes("2 gpt-image-2 pictures, 1 nano-banana-2 pictures"));
+  for (const s of [KEY, SECRET, GUEST]) assert.ok(!said.includes(s));
+});
+
+test("taking away the office's secret shuts the guest door too", async () => {
+  openDoor();
+  delete env.STAMP_SECRET;
+  assert.equal((await visit("POST", "/guest/image", { prompt: "a cat" })).status, 503);
 });
